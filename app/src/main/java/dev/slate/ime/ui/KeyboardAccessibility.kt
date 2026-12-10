@@ -132,7 +132,13 @@ internal class KeyboardAccessibility(
     fun reset() {
         focusedKey = -1
         hovered = -1
-        if (service.isEnabled) host.sendAccessibilityEvent(AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED)
+        if (service.isEnabled && host.isAttachedToWindow) {
+            // A layout change can reuse a virtual ID for an entirely different key.
+            val event = AccessibilityEvent.obtain(AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED)
+            event.setSource(host)
+            event.contentChangeTypes = AccessibilityEvent.CONTENT_CHANGE_TYPE_SUBTREE
+            host.sendAccessibilityEventUnchecked(event)
+        }
     }
 
     private fun send(index: Int, kind: Int) {
