@@ -66,6 +66,30 @@ class CandidateBarView(context: Context) : LinearLayout(context) {
             super.dispatchDraw(canvas)
         }
     }
+    private var boundCount = 0
+    private fun rowBatchSize(): Int {
+        val viewport = scroll.width.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels
+        return 3 * (viewport / dp(52).coerceAtLeast(1) + 1)
+    }
+
+    private fun bindRow(from: Int, end: Int) {
+        for (i in from until end) {
+            val choice = if (i < words.childCount) words.getChildAt(i) as Choice
+            else Choice(context, gridCell = false).also {
+                words.addView(it, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.MATCH_PARENT))
+            }
+            choice.visibility = VISIBLE
+            choice.bind(candidates[i], i == 0)
+        }
+        boundCount = end
+    }
+
+    private val extendRow = Runnable {
+        if (!isExpanded && scroll.width > 0 && words.width - scroll.scrollX <= scroll.width * 2) {
+            bindRow(boundCount, minOf(candidates.size, boundCount + rowBatchSize()))
+        }
+    }
+
     private val stackedSpelling = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)
     private val stackedWords = LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f)
     private val inlineSpelling = LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.MATCH_PARENT)
@@ -113,6 +137,12 @@ class CandidateBarView(context: Context) : LinearLayout(context) {
         setPadding(dp(8), dp(4), dp(8), 0)
         strip.orientation = VERTICAL
         strip.addView(source, stackedSpelling)
+        scroll.setOnScrollChangeListener { _, x, _, previous, _ ->
+            if (x > previous && boundCount < candidates.size && words.width - x <= scroll.width * 2) {
+                removeCallbacks(extendRow)
+                postOnAnimation(extendRow)
+            }
+        }
         scroll.addView(words, FrameLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.MATCH_PARENT))
         strip.addView(scroll, stackedWords)
         header.addView(strip, LayoutParams(0, LayoutParams.MATCH_PARENT, 1f))
@@ -135,6 +165,8 @@ class CandidateBarView(context: Context) : LinearLayout(context) {
     fun setCandidates(items: List<String>, spelling: String, prediction: Boolean = false) {
         val label = if (prediction && items.isNotEmpty()) "联想" else spelling
         val changed = candidates != items || source.text.toString() != label
+        if (!changed) return
+        removeCallbacks(extendRow)
         candidates = items
         source.text = label
         source.contentDescription = when {
@@ -143,26 +175,15 @@ class CandidateBarView(context: Context) : LinearLayout(context) {
             else -> "拼音 $spelling"
         }
         source.visibility = if (label.isEmpty()) GONE else VISIBLE
-        for (i in items.indices) {
-            val choice = if (i < words.childCount) {
-                words.getChildAt(i) as Choice
-            } else {
-                Choice(context, gridCell = false).also {
-                    words.addView(it, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.MATCH_PARENT))
-                }
-            }
-            choice.visibility = VISIBLE
-            choice.bind(items[i], i == 0)
-        }
-        for (i in items.size until words.childCount) words.getChildAt(i).visibility = GONE
+        // Populate a few viewports immediately. Flinging extends the native row before it reaches the end.
+        bindRow(0, minOf(items.size, rowBatchSize()))
+        for (i in boundCount until words.childCount) words.getChildAt(i).visibility = GONE
         toggle.visibility = if (items.isEmpty()) GONE else VISIBLE
         if (items.isEmpty()) collapse()
-        if (changed) {
-            adapter.notifyDataSetChanged()
-            grid.setSelection(0)
-            scroll.scrollTo(0, 0)
-            words.invalidate()
-        }
+        adapter.notifyDataSetChanged()
+        grid.setSelection(0)
+        scroll.scrollTo(0, 0)
+        words.invalidate()
     }
 
     fun collapse() = setExpanded(false)
@@ -245,6 +266,7 @@ class CandidateBarView(context: Context) : LinearLayout(context) {
         }
 
         fun bind(word: String, leading: Boolean) {
+            if (this.word == word && this.leading == leading) return
             this.word = word
             this.leading = leading
             text = word
