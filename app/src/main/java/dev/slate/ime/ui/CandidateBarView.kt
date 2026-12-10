@@ -2,13 +2,19 @@ package dev.slate.ime.ui
 
 import android.content.Context
 import android.graphics.Canvas
+import android.graphics.Color
 import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.RectF
 import android.graphics.Typeface
+import android.graphics.drawable.ColorDrawable
 import android.text.TextUtils
 import android.view.Gravity
 import android.view.View
+import android.view.ViewGroup
+import android.widget.BaseAdapter
 import android.widget.FrameLayout
+import android.widget.GridView
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -16,9 +22,15 @@ import kotlin.math.roundToInt
 
 class CandidateBarView(context: Context) : LinearLayout(context) {
     var onChoose: (String) -> Unit = {}
+    var onExpanded: (Boolean) -> Unit = {}
+    var isExpanded = false
+        private set
+
     private val density = resources.displayMetrics.density
     private var theme = GlassTheme.resolve(context)
     private val painter = GlassSurfacePainter(context, candidateOnly = true)
+    private var candidates: List<String> = emptyList()
+
     private val source = TextView(context).apply {
         textSize = 12f
         gravity = Gravity.CENTER_VERTICAL
@@ -26,21 +38,14 @@ class CandidateBarView(context: Context) : LinearLayout(context) {
         isSingleLine = true
         ellipsize = TextUtils.TruncateAt.END
         setPadding(dp(8), 0, dp(8), 0)
-        visibility = View.GONE
+        visibility = GONE
     }
     private val scroll = HorizontalScrollView(context).apply {
         isHorizontalScrollBarEnabled = false
-        isFillViewport = false
         overScrollMode = OVER_SCROLL_NEVER
-        isHorizontalFadingEdgeEnabled = false
     }
     private val words = object : LinearLayout(context) {
         private val lensBounds = RectF()
-
-        init {
-            orientation = HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
 
         override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
             super.onSizeChanged(w, h, oldw, oldh)
@@ -49,48 +54,72 @@ class CandidateBarView(context: Context) : LinearLayout(context) {
 
         override fun dispatchDraw(canvas: Canvas) {
             val first = getChildAt(0)
-            if (first != null && first.visibility == View.VISIBLE) {
-                // Use the row coordinate system. A centered single-line TextView scrolls its own canvas.
-                val insetY = if (first.height >= dp(40)) dp(4) else dp(1)
+            if (first != null && first.visibility == VISIBLE) {
+                // A single-line TextView scrolls its own canvas. The capsule follows its actual row bounds.
+                val inset = if (first.height >= dp(40)) dp(4) else dp(1)
                 lensBounds.set(
-                    (first.left + dp(2)).toFloat(), (first.top + insetY).toFloat(),
-                    (first.right - dp(2)).toFloat(), (first.bottom - insetY).toFloat()
+                    (first.left + dp(2)).toFloat(), (first.top + inset).toFloat(),
+                    (first.right - dp(2)).toFloat(), (first.bottom - inset).toFloat()
                 )
                 painter.drawLens(canvas, lensBounds, LensKind.CANDIDATE)
             }
             super.dispatchDraw(canvas)
         }
     }
-
     private val stackedSpelling = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)
     private val stackedWords = LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f)
     private val inlineSpelling = LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.MATCH_PARENT)
     private val inlineWords = LayoutParams(0, LayoutParams.MATCH_PARENT, 1f)
+    private val strip = object : LinearLayout(context) {
+        override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+            val inline = isExpanded || source.visibility == VISIBLE &&
+                MeasureSpec.getSize(heightMeasureSpec) < source.lineHeight * 2.6f + dp(12)
+            val axis = if (inline) HORIZONTAL else VERTICAL
+            if (axis != orientation) {
+                orientation = axis
+                source.layoutParams = if (inline) inlineSpelling else stackedSpelling
+                scroll.layoutParams = if (inline) inlineWords else stackedWords
+            }
+            val limit = if (inline && !isExpanded) MeasureSpec.getSize(widthMeasureSpec) / 3 else Int.MAX_VALUE
+            if (source.maxWidth != limit) source.maxWidth = limit
+            super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+        }
+    }
+    private val toggle = ExpandButton(context)
+    private val header = LinearLayout(context)
+    private val headerSize = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)
+    private val adapter = object : BaseAdapter() {
+        override fun getCount() = candidates.size
+        override fun getItem(position: Int) = candidates[position]
+        override fun getItemId(position: Int) = position.toLong()
+        override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
+            val choice = convertView as? Choice ?: Choice(context, gridCell = true)
+            choice.bind(getItem(position), position == 0)
+            return choice
+        }
+    }
+    private val grid = GridView(context).apply {
+        numColumns = GridView.AUTO_FIT
+        stretchMode = GridView.STRETCH_COLUMN_WIDTH
+        columnWidth = dp(96)
+        overScrollMode = OVER_SCROLL_NEVER
+        selector = ColorDrawable(Color.TRANSPARENT)
+        visibility = GONE
+        adapter = this@CandidateBarView.adapter
+    }
 
     init {
         orientation = VERTICAL
         setPadding(dp(8), dp(4), dp(8), 0)
-        addView(source, stackedSpelling)
+        strip.orientation = VERTICAL
+        strip.addView(source, stackedSpelling)
         scroll.addView(words, FrameLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.MATCH_PARENT))
-        addView(scroll, stackedWords)
+        strip.addView(scroll, stackedWords)
+        header.addView(strip, LayoutParams(0, LayoutParams.MATCH_PARENT, 1f))
+        header.addView(toggle, LayoutParams(dp(48), LayoutParams.MATCH_PARENT))
+        addView(header, headerSize)
+        addView(grid, LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f))
         applyTheme(theme)
-    }
-
-    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-        val height = MeasureSpec.getSize(heightMeasureSpec)
-        // Keep a full line for candidates on a short landscape keyboard or at large font scales.
-        val inline = source.visibility == View.VISIBLE &&
-            MeasureSpec.getMode(heightMeasureSpec) != MeasureSpec.UNSPECIFIED &&
-            height < source.lineHeight * 2.6f + dp(12)
-        val axis = if (inline) HORIZONTAL else VERTICAL
-        if (axis != orientation) {
-            orientation = axis
-            source.layoutParams = if (inline) inlineSpelling else stackedSpelling
-            scroll.layoutParams = if (inline) inlineWords else stackedWords
-        }
-        val widthLimit = if (inline) MeasureSpec.getSize(widthMeasureSpec) / 3 else Int.MAX_VALUE
-        if (source.maxWidth != widthLimit) source.maxWidth = widthLimit
-        super.onMeasure(widthMeasureSpec, heightMeasureSpec)
     }
 
     fun applyTheme(theme: GlassTheme) {
@@ -98,79 +127,142 @@ class CandidateBarView(context: Context) : LinearLayout(context) {
         painter.applyTheme(theme)
         source.setTextColor(theme.secondaryText)
         words.invalidate()
+        toggle.invalidate()
         for (i in 0 until words.childCount) (words.getChildAt(i) as Choice).restyle()
+        adapter.notifyDataSetChanged()
     }
 
     fun setCandidates(items: List<String>, spelling: String) {
+        val changed = candidates != items || source.text.toString() != spelling
+        candidates = items
         source.text = spelling
         source.contentDescription = if (spelling.isEmpty()) null else "拼音 $spelling"
-        source.visibility = if (spelling.isEmpty()) View.GONE else View.VISIBLE
+        source.visibility = if (spelling.isEmpty()) GONE else VISIBLE
         for (i in items.indices) {
             val choice = if (i < words.childCount) {
                 words.getChildAt(i) as Choice
             } else {
-                Choice(context, i == 0).also {
+                Choice(context, gridCell = false).also {
                     words.addView(it, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.MATCH_PARENT))
                 }
             }
-            choice.visibility = View.VISIBLE
-            choice.text = items[i]
-            choice.contentDescription = if (i == 0) "首选，${items[i]}" else items[i]
+            choice.visibility = VISIBLE
+            choice.bind(items[i], i == 0)
         }
-        for (i in items.size until words.childCount) words.getChildAt(i).visibility = View.GONE
-        words.invalidate()
-        scroll.scrollTo(0, 0)
+        for (i in items.size until words.childCount) words.getChildAt(i).visibility = GONE
+        toggle.visibility = if (items.isEmpty()) GONE else VISIBLE
+        if (items.isEmpty()) collapse()
+        if (changed) {
+            adapter.notifyDataSetChanged()
+            grid.setSelection(0)
+            scroll.scrollTo(0, 0)
+            words.invalidate()
+        }
+    }
+
+    fun collapse() = setExpanded(false)
+
+    private fun setExpanded(value: Boolean) {
+        if (value == isExpanded || value && candidates.isEmpty()) return
+        isExpanded = value
+        headerSize.height = if (value) dp(44) else LayoutParams.MATCH_PARENT
+        header.layoutParams = headerSize
+        scroll.visibility = if (value) GONE else VISIBLE
+        grid.visibility = if (value) VISIBLE else GONE
+        toggle.contentDescription = if (value) "收起候选" else "展开候选"
+        toggle.invalidate()
+        if (value) grid.setSelection(0)
+        onExpanded(value)
     }
 
     private fun dp(value: Int) = (value * density).roundToInt()
 
-    private inner class Choice(context: Context, private val leading: Boolean) : TextView(context) {
-        private val bounds = RectF()
-        private val focusPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    private inner class ExpandButton(context: Context) : View(context) {
+        private val ink = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
-            strokeWidth = resources.displayMetrics.density
+            strokeWidth = 1.5f * density
+            strokeCap = Paint.Cap.ROUND
+            strokeJoin = Paint.Join.ROUND
+        }
+        private val chevron = Path().apply {
+            moveTo(-6f * density, -2.5f * density)
+            lineTo(0f, 3f * density)
+            lineTo(6f * density, -2.5f * density)
+        }
+
+        init {
+            contentDescription = "展开候选"
+            visibility = GONE
+            isFocusable = true
+            setOnClickListener { setExpanded(!isExpanded) }
+        }
+
+        override fun getAccessibilityClassName(): CharSequence = "android.widget.Button"
+
+        override fun onDraw(canvas: Canvas) {
+            ink.color = if (isPressed || isFocused) theme.text else theme.secondaryText
+            canvas.save()
+            canvas.translate(width * 0.5f, height * 0.5f)
+            if (isExpanded) canvas.rotate(180f)
+            canvas.drawPath(chevron, ink)
+            canvas.restore()
+        }
+    }
+
+    private inner class Choice(context: Context, gridCell: Boolean) : TextView(context) {
+        private var word = ""
+        private var leading = false
+        private val ring = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = density
         }
 
         init {
             textSize = 17f
-            typeface = if (leading) MEDIUM else Typeface.DEFAULT
             gravity = Gravity.CENTER
             includeFontPadding = false
-            isSingleLine = true
-            setPadding(dp(12), 0, dp(12), 0)
-            minWidth = dp(52)
+            if (gridCell) {
+                maxLines = 2
+                ellipsize = TextUtils.TruncateAt.END
+                minHeight = dp(48)
+            } else {
+                isSingleLine = true
+                minWidth = dp(52)
+            }
+            val padding = if (gridCell) dp(4) else dp(12)
+            setPadding(padding, 0, padding, 0)
             isFocusable = true
             defaultFocusHighlightEnabled = false
-            setOnClickListener { onChoose(text.toString()) }
+            setOnClickListener {
+                onChoose(word)
+                collapse()
+            }
+        }
+
+        fun bind(word: String, leading: Boolean) {
+            this.word = word
+            this.leading = leading
+            text = word
+            contentDescription = if (leading) "首选，$word" else word
             restyle()
         }
 
         fun restyle() {
+            typeface = if (leading) MEDIUM else Typeface.DEFAULT
             setTextColor(if (leading) theme.accent else theme.text)
-            focusPaint.color = theme.text
+            ring.color = theme.text
             invalidate()
         }
 
         override fun getAccessibilityClassName(): CharSequence = "android.widget.Button"
 
-        override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
-            super.onSizeChanged(w, h, oldw, oldh)
-            // Keep compact landscape candidates tall enough for the type.
-            val insetY = if (h >= dp(40)) dp(4) else dp(1)
-            bounds.set(dp(2).toFloat(), insetY.toFloat(), (w - dp(2)).toFloat(), (h - insetY).toFloat())
-        }
-
-        override fun drawableStateChanged() {
-            super.drawableStateChanged()
-            invalidate()
-        }
-
         override fun onDraw(canvas: Canvas) {
             if (isFocused || isPressed) {
-                val radius = bounds.height() * 0.5f
+                val inset = 2f * density
+                val radius = 8f * density
                 canvas.save()
                 canvas.translate(scrollX.toFloat(), scrollY.toFloat())
-                canvas.drawRoundRect(bounds, radius, radius, focusPaint)
+                canvas.drawRoundRect(inset, inset, width - inset, height - inset, radius, radius, ring)
                 canvas.restore()
             }
             super.onDraw(canvas)

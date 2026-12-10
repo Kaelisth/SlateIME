@@ -2,91 +2,99 @@ package dev.slate.ime.ui
 
 import android.annotation.TargetApi
 import android.graphics.Canvas
+import android.graphics.LinearGradient
 import android.graphics.Paint
+import android.graphics.RenderEffect
+import android.graphics.RenderNode
 import android.graphics.RuntimeShader
+import android.graphics.Shader
 import android.os.Build
+import kotlin.math.ceil
 
 enum class LensKind { CANDIDATE, PREVIEW, PRESS }
 
-/** The optical field is generated in lens coordinates. Window blur belongs to the compositor. */
+/** One small RenderNode supplies the IME's own material pixels to the effect. */
 @TargetApi(Build.VERSION_CODES.TIRAMISU)
-internal class LiquidGlassShader(private val kind: LensKind) {
+internal class LiquidGlassShader(kind: LensKind) {
     private val shader = RuntimeShader(PROGRAM)
-    private val paint = Paint().apply { shader = this@LiquidGlassShader.shader }
-
-    private var lastWidth = Float.NaN
-    private var lastHeight = Float.NaN
-    private var lastRadius = Float.NaN
-    private var lastX = Float.NaN
-    private var lastY = Float.NaN
-
-    init {
-        shader.setFloatUniform("surface", kind.ordinal.toFloat())
-        shader.setFloatUniform("contact", 0f, 0f)
+    private val node = RenderNode("Slate glass").apply {
+        alpha = when (kind) {
+            LensKind.CANDIDATE -> .90f
+            LensKind.PREVIEW -> .96f
+            LensKind.PRESS -> .10f
+        }
+        setClipToBounds(true)
     }
+    private val sourcePaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val stops = floatArrayOf(0f, .43f, 1f)
+    private val colors = IntArray(3)
+    private var width = 0f
+    private var height = 0f
+    private var radius = 0f
+    private var dirty = true
 
     fun applyTheme(theme: GlassTheme) {
-        shader.setColorUniform("glassColor", if (theme.dark) 0xff404447.toInt() else 0xfff6f7f7.toInt())
-        shader.setFloatUniform("night", if (theme.dark) 1f else 0f)
+        colors[0] = theme.lensTop
+        colors[1] = theme.lensBody
+        colors[2] = theme.lensFoot
+        shader.setColorUniform("rimLight", theme.rimLight)
+        shader.setColorUniform("rimShadow", theme.rimDark)
+        dirty = true
     }
 
-    fun draw(canvas: Canvas, width: Float, height: Float, radius: Float, x: Float, y: Float) {
-        if (width != lastWidth || height != lastHeight) {
-            shader.setFloatUniform("extent", width, height)
-            lastWidth = width
-            lastHeight = height
+    fun draw(canvas: Canvas, w: Float, h: Float, r: Float) {
+        if (dirty || width != w || height != h || radius != r || !node.hasDisplayList()) {
+            width = w
+            height = h
+            radius = r
+            val pw = ceil(w).toInt().coerceAtLeast(1)
+            val ph = ceil(h).toInt().coerceAtLeast(1)
+            node.setPosition(0, 0, pw, ph)
+            sourcePaint.shader = LinearGradient(0f, 0f, .35f * w, h, colors, stops, Shader.TileMode.CLAMP)
+            val recording = node.beginRecording(pw, ph)
+            recording.drawRect(0f, 0f, pw.toFloat(), ph.toFloat(), sourcePaint)
+            node.endRecording()
+            shader.setFloatUniform("extent", w, h)
+            shader.setFloatUniform("radius", r)
+            // RenderEffect snapshots the uniforms. Only a geometry or palette change needs a new effect.
+            node.setRenderEffect(RenderEffect.createRuntimeShaderEffect(shader, "content"))
+            dirty = false
         }
-        if (radius != lastRadius) {
-            shader.setFloatUniform("radius", radius)
-            lastRadius = radius
-        }
-        if (kind == LensKind.PRESS && (x != lastX || y != lastY)) {
-            shader.setFloatUniform("contact", x, y)
-            lastX = x
-            lastY = y
-        }
-        canvas.drawRect(0f, 0f, width, height, paint)
+        canvas.drawRenderNode(node)
     }
 
     private companion object {
         const val PROGRAM = """
+            uniform shader content;
             uniform float2 extent;
-            uniform float2 contact;
             uniform float radius;
-            uniform float night;
-            uniform float surface;
-            layout(color) uniform half4 glassColor;
-
-            float field(float2 p) {
-                float2 uv = p / extent;
-                float shoulder = 1.0 - smoothstep(0.0, 0.72, 0.22 * uv.x + 0.78 * uv.y);
-                float line = 1.0 - smoothstep(0.0, 0.17, abs(uv.y + 0.16 * uv.x - 0.18));
-                return 0.032 * shoulder + 0.018 * line;
-            }
+            layout(color) uniform half4 rimLight;
+            layout(color) uniform half4 rimShadow;
 
             half4 main(float2 p) {
-                float2 c = p - 0.5 * extent;
-                float2 q = abs(c) - (0.5 * extent - radius);
+                float2 size = max(extent, float2(1.0));
+                float2 c = p - 0.5 * size;
+                float2 q = abs(c) - (0.5 * size - radius);
                 float2 outside = max(q, float2(0.0));
-                float d = length(outside) + min(max(q.x, q.y), 0.0) - radius;
+                float len = length(outside);
+                float d = len + min(max(q.x, q.y), 0.0) - radius;
                 float2 axis = q.x > q.y ? float2(1.0, 0.0) : float2(0.0, 1.0);
-                float2 n = sign(c) * (length(outside) > 0.001
-                    ? outside / max(length(outside), 0.001) : axis);
+                float2 normal = sign(c) * (len > 0.001 ? outside / max(len, 0.001) : axis);
 
-                float rim = 1.0 - smoothstep(0.0, min(6.0, radius), max(-d, 0.0));
-                float2 bent = p + n * (1.7 * rim);
-                float2 split = n * (0.19 * rim);
-                float3 sheen = float3(field(bent + split), field(bent), field(bent - split));
-                float edge = 1.0 - smoothstep(0.2, 1.25, abs(d + 0.55));
-                float direction = dot(n, float2(-0.60, -0.80));
-                float spec = edge * (max(direction, 0.0) * 0.23 + min(direction, 0.0) * 0.13);
-                float glint = 1.0 - smoothstep(0.0, max(0.95 * extent.y, 1.0), length(p - contact));
-                float press = step(1.5, surface);
-                float3 rgb = float3(glassColor.rgb) + sheen - 0.025 + spec + 0.022 * rim * rim;
-                rgb += press * glint * (0.14 + 0.08 * night);
-                float alpha = mix(0.89 + 0.07 * step(0.5, surface),
-                                  0.055 + 0.11 * glint + 0.12 * edge, press);
-                alpha *= 1.0 - smoothstep(-0.5, 0.5, d);
+                float rim = 1.0 - smoothstep(0.0, clamp(radius, 1.0, 6.0), max(-d, 0.0));
+                float2 bent = p - normal * 1.75 * rim;
+                float2 split = normal * 0.19 * rim;
+                float2 lo = float2(0.5);
+                float2 hi = size - lo;
+                half4 mid = content.eval(clamp(bent, lo, hi));
+                half3 rgb = half3(content.eval(clamp(bent + split, lo, hi)).r, mid.g,
+                                  content.eval(clamp(bent - split, lo, hi)).b);
+                rgb /= max(mid.a, 0.001);
+                float light = dot(normal, float2(-0.6, -0.8));
+                float edge = 1.0 - smoothstep(0.15, 1.25, abs(d + 0.55));
+                rgb = mix(rgb, rimLight.rgb, rimLight.a * (edge * max(light, 0.0) + 0.055 * rim * rim));
+                rgb = mix(rgb, rimShadow.rgb, rimShadow.a * edge * max(-light, 0.0));
+                half alpha = mid.a * (1.0 - smoothstep(-0.5, 0.5, d));
                 return half4(clamp(rgb, 0.0, 1.0) * alpha, alpha);
             }
         """

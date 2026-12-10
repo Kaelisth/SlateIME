@@ -19,6 +19,15 @@ data class GlassTheme(
     val hairline: Int,
     val trail: Int
 ) {
+    val rimLight = if (dark) 0x53ffffff else 0xcbffffff.toInt()
+    val rimDark = if (dark) 0x75313539 else 0x5353595c
+    val shadow = if (dark) 0x44000000 else 0x2321262a
+    val faceSheen = if (dark) 0x20ffffff else 0x50ffffff
+    val touchSheen = if (dark) 0x45ffffff else 0x29ffffff
+    val lensTop = if (dark) 0xff51565a.toInt() else 0xfffafbfb.toInt()
+    val lensBody = if (dark) 0xff404448.toInt() else 0xfff0f2f3.toInt()
+    val lensFoot = if (dark) 0xff393d40.toInt() else 0xffe9ecee.toInt()
+
     companion object {
         fun resolve(context: Context, darkOverride: Boolean? = null): GlassTheme {
             val dark = darkOverride ?: (
