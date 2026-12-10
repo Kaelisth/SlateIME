@@ -7,70 +7,113 @@ import kotlin.math.exp
 import kotlin.math.ln
 import kotlin.math.sqrt
 
-class SwipePinyinDecoder(lexicon: Lexicon, centers: Map<Char, Vec2>) : SwipeDecoder {
-    private data class Samples(val position: FloatArray, val shape: FloatArray, val length: Float)
-    private data class Template(val spelling: String, val samples: Samples)
+class SwipePinyinDecoder private constructor(
+    words: Map<String, Int>,
+    centers: Map<Char, Vec2>,
+    syllables: Map<String, Int>,
+    segmentedWords: Map<String, Int>
+) : SwipeDecoder {
+    constructor(lexicon: Lexicon, centers: Map<Char, Vec2>) : this(
+        lexicon.entries.mapValues { (_, entries) -> entries.maxOf { it.frequency } },
+        centers, lexicon.syllableFrequencies,
+        buildMap {
+            for (entries in lexicon.entries.values) for (entry in entries) {
+                if (entry.syllables.size !in 2..4) continue
+                val segmented = entry.syllables.joinToString("'")
+                put(segmented, maxOf(get(segmented) ?: 0, entry.frequency))
+            }
+        }
+    )
 
-    // Express both axes in key pitches, including on wide landscape keyboards.
-    private val pitchX = abs(centers.getValue('w').x - centers.getValue('q').x).coerceAtLeast(0.001f)
-    private val pitchY = abs(centers.getValue('a').y - centers.getValue('q').y).coerceAtLeast(0.001f)
-    private val keys = Array(26) { index -> inKeyUnits(centers.getValue('a' + index)) }
+    private data class Samples(val position: FloatArray, val shape: FloatArray, val length: Float)
+    private data class Template(val spelling: String, val samples: Samples, val logPrior: Float, val short: Boolean)
+
+    private val geometry = GlideGeometry(centers)
+    private val keys = geometry.keys
     private val buckets = Array(26 * 26) { mutableListOf<Template>() }
+    private val continuous = if (syllables.isEmpty()) null else SyllableBeam(keys, syllables, segmentedWords)
 
     init {
-        for (spelling in lexicon.entries.keys) {
-            val vertices = spelling.map { keys[it - 'a'] }
-            val bucket = (spelling.first() - 'a') * 26 + (spelling.last() - 'a')
-            buckets[bucket].add(Template(spelling, resample(vertices)))
+        val usable = words.filter { (spelling, frequency) ->
+            frequency > 0 && spelling.any { it in keys } &&
+                spelling.all { it in keys || it == '\'' || it == '’' }
+        }
+        val peak = usable.values.maxOrNull() ?: 1
+        for ((spelling, frequency) in usable) {
+            val letters = spelling.filter { it in keys }
+            val vertices = letters.map { keys.getValue(it) }
+            val bucket = (letters.first() - 'a') * 26 + (letters.last() - 'a')
+            val prior = ln(peak.toFloat() / frequency).coerceIn(0f, 8f)
+            buckets[bucket].add(Template(spelling, resample(vertices), prior, letters.length <= 3))
         }
     }
 
     override fun decode(path: List<Vec2>): List<PinyinCandidate> {
-        if (path.isEmpty()) return emptyList()
+        if (path.isEmpty() || keys.isEmpty()) return emptyList()
         val vertices = ArrayList<Vec2>(path.size)
-        for ((index, point) in path.withIndex()) {
-            if (!point.x.isFinite() || !point.y.isFinite()) return emptyList()
-            val next = inKeyUnits(point)
-            // Ignore jitter below six percent of a key pitch, retaining both endpoints.
-            if (vertices.isEmpty() || index == path.lastIndex || squaredDistance(next, vertices.last()) > 0.0036f) {
-                vertices.add(next)
+        for (point in path) {
+            if (point.x !in -0.5f..1.5f || point.y !in -0.5f..1.5f) return emptyList()
+            // Preserve tiny and repeated movements for dwell detection in the continuous search.
+            vertices.add(geometry.inKeyUnits(point))
+        }
+        val clean = ArrayList<Vec2>(vertices.size)
+        for ((index, point) in vertices.withIndex()) {
+            if (clean.isEmpty() || index == vertices.lastIndex || squaredDistance(point, clean.last()) > 0.0036f) clean.add(point)
+        }
+        val input = resample(clean)
+        val nearby = matchTemplates(input, clean.first(), clean.last(), 1.35f)
+        val words = if (nearby.size < LIMIT || nearby.first().score < 0.36f) {
+            matchTemplates(input, clean.first(), clean.last(), 2f)
+        } else nearby
+        if (continuous == null || input.length < 3f || (words.firstOrNull()?.score ?: 0f) > 0.66f) return words
+        val sequences = continuous.decode(vertices)
+        if (sequences.isEmpty()) return words.filter { it.score >= MIN_TEMPLATE_CONFIDENCE }
+        // Both searches score the complete stroke. Very weak fits are often unrelated short words.
+        val direct = words.filter { it.score >= MIN_TEMPLATE_CONFIDENCE }.associateBy { it.pinyin }
+        val ranked = mutableMapOf<String, PinyinCandidate>()
+        ranked.putAll(direct)
+        for (sequence in sequences) {
+            val joined = sequence.pinyin.replace("'", "")
+            val whole = direct[joined]
+            val spelling = whole?.pinyin ?: sequence.pinyin
+            if (sequence.score > (ranked[joined]?.score ?: 0f)) {
+                ranked[joined] = PinyinCandidate(spelling, sequence.score)
             }
         }
-        val input = resample(vertices)
-        val starts = neighbors(vertices.first())
-        val ends = neighbors(vertices.last())
+        return ranked.values.sortedByDescending { it.score }.take(LIMIT)
+    }
+
+    private fun matchTemplates(input: Samples, first: Vec2, last: Vec2, radius: Float): List<PinyinCandidate> {
+        val starts = neighbors(first, radius)
+        val ends = neighbors(last, radius)
         val best = PriorityQueue<PinyinCandidate>(compareBy<PinyinCandidate> { it.score }.thenByDescending { it.pinyin })
-        for (start in starts) {
-            for (end in ends) {
-                for ((spelling, samples) in buckets[start * 26 + end]) {
-                    val distance = distance(input, samples)
-                    val score = exp(-2.1f * distance)
-                    if (best.size < LIMIT || score > best.element().score) {
-                        if (best.size == LIMIT) best.remove()
-                        best.add(PinyinCandidate(spelling, score))
-                    }
+        for (start in starts) for (end in ends) {
+            for (template in buckets[start * 26 + end]) {
+                var error = distance(input, template.samples) + 0.019f * template.logPrior
+                if (template.short) {
+                    // na stops across the board. nan covers two arcs and doubles back to its start.
+                    error += 0.85f * abs(foldback(input) - foldback(template.samples))
+                }
+                val score = exp(-2.1f * error)
+                if (best.size < LIMIT || score > best.element().score) {
+                    if (best.size == LIMIT) best.remove()
+                    best.add(PinyinCandidate(template.spelling, score))
                 }
             }
         }
         return best.sortedWith(compareByDescending<PinyinCandidate> { it.score }.thenBy { it.pinyin })
     }
 
-    private fun inKeyUnits(point: Vec2) = Vec2(point.x / pitchX, point.y / pitchY)
-
-    private fun neighbors(point: Vec2): List<Int> {
-        val result = mutableListOf<Int>()
-        var nearest = 0
-        var nearestSquared = Float.POSITIVE_INFINITY
-        for (index in keys.indices) {
-            val squared = squaredDistance(point, keys[index])
-            if (squared < nearestSquared) {
-                nearest = index
-                nearestSquared = squared
-            }
-            if (squared <= 1.35f * 1.35f) result.add(index)
-        }
-        return result.ifEmpty { listOf(nearest) }
+    private fun foldback(samples: Samples): Float {
+        val coordinates = samples.position
+        val last = coordinates.size - 2
+        val x = coordinates[last] - coordinates[0]
+        val y = coordinates[last + 1] - coordinates[1]
+        return (samples.length - sqrt(x * x + y * y)).coerceAtLeast(0f) / (samples.length + 0.1f)
     }
+
+    private fun neighbors(point: Vec2, radius: Float): List<Int> =
+        keys.filterValues { squaredDistance(point, it) <= radius * radius }.keys.map { it - 'a' }
 
     private fun resample(vertices: List<Vec2>): Samples {
         val arc = FloatArray(vertices.size)
@@ -144,8 +187,12 @@ class SwipePinyinDecoder(lexicon: Lexicon, centers: Map<Char, Vec2>) : SwipeDeco
         return dx * dx + dy * dy
     }
 
-    private companion object {
-        const val SAMPLE_COUNT = 32
-        const val LIMIT = 8
+    companion object {
+        private const val SAMPLE_COUNT = 32
+        private const val LIMIT = 8
+        private const val MIN_TEMPLATE_CONFIDENCE = 0.16f
+
+        fun english(words: Map<String, Int>, centers: Map<Char, Vec2>): SwipePinyinDecoder =
+            SwipePinyinDecoder(words, centers, emptyMap(), emptyMap())
     }
 }
