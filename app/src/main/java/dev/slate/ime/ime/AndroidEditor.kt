@@ -19,6 +19,18 @@ internal class CursorTracker(private var start: Int, private var end: Int) {
         )
     }
 
+    fun finish() { composingStart = null }
+
+    fun move(direction: Int, units: Int, select: (Int) -> Boolean): Boolean {
+        if (start < 0 || end < 0) return false
+        val target = when {
+            start == end -> (start + direction * units).coerceAtLeast(0)
+            direction < 0 -> minOf(start, end)
+            else -> maxOf(start, end)
+        }
+        return predict(target, null) { select(target) }
+    }
+
     fun suffixStart(length: Int): Int? = (end - length).takeIf { start == end && it >= 0 }
 
     fun replaceSuffix(oldLength: Int, newLength: Int, edit: () -> Boolean): Boolean =
@@ -104,6 +116,31 @@ internal class AndroidEditor(
         } finally {
             if (active) connection.finishComposingText()
             connection.endBatchEdit()
+        }
+    }
+
+    override fun finishComposition() {
+        if (active) {
+            cursor.finish()
+            connection.finishComposingText()
+        }
+    }
+
+    override fun beforeCursor(length: Int): String =
+        if (active) connection.getTextBeforeCursor(length, 0)?.toString().orEmpty() else ""
+
+    override fun moveCursor(direction: Int) {
+        if (!active) return
+        val adjacent = if (direction < 0) connection.getTextBeforeCursor(2, 0)
+            else connection.getTextAfterCursor(2, 0)
+        val units = if (adjacent.isNullOrEmpty()) 0 else Character.charCount(
+            if (direction < 0) Character.codePointBefore(adjacent, adjacent.length)
+            else Character.codePointAt(adjacent, 0)
+        )
+        if (!cursor.move(direction, units) { connection.setSelection(it, it) }) {
+            val key = if (direction < 0) KeyEvent.KEYCODE_DPAD_LEFT else KeyEvent.KEYCODE_DPAD_RIGHT
+            connection.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, key))
+            connection.sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP, key))
         }
     }
 

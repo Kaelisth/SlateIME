@@ -24,17 +24,22 @@ import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
 import android.widget.LinearLayout
 import dev.slate.ime.R
-import dev.slate.ime.decoder.PinyinCandidate
 import dev.slate.ime.decoder.SwipeDecoder
 import dev.slate.ime.decoder.SwipePinyinDecoder
 import dev.slate.ime.decoder.Vec2
 import dev.slate.ime.engine.Lexicon
 import dev.slate.ime.engine.LocalPinyinEngine
+import dev.slate.ime.engine.PhrasePairs
 import dev.slate.ime.engine.PinyinEngine
 import dev.slate.ime.ui.CandidateBarView
 import dev.slate.ime.ui.GlassTheme
 import dev.slate.ime.ui.KeyboardView
+import dev.slate.ime.ui.LetterCase
 import java.util.function.Consumer
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
@@ -51,8 +56,12 @@ class SwipeImeService : InputMethodService() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private lateinit var dictionary: Deferred<Lexicon>
     private lateinit var conversion: Deferred<PinyinEngine>
+    private lateinit var englishWords: Deferred<Map<String, Int>>
+    private val preferences by lazy { createDeviceProtectedStorageContext().getSharedPreferences("keyboard", MODE_PRIVATE) }
+    private var language = InputLanguage.CHINESE
     private var layoutCenters: Map<Char, Vec2> = emptyMap()
     private var geometryDecoder: Deferred<SwipeDecoder>? = null
+    private var englishDecoder: Deferred<SwipeDecoder>? = null
 
     private var panel: LinearLayout? = null
     private var keyboard: KeyboardView? = null
@@ -75,7 +84,20 @@ class SwipeImeService : InputMethodService() {
         dictionary = scope.async(Dispatchers.IO) {
             assets.open("pinyin_lexicon.tsv").bufferedReader(Charsets.UTF_8).use(Lexicon::read)
         }
-        conversion = scope.async(Dispatchers.Default) { LocalPinyinEngine(dictionary.await()) }
+        conversion = scope.async(Dispatchers.Default) {
+            val pairs = withContext(Dispatchers.IO) {
+                assets.open("next_word_lexicon.tsv").bufferedReader().use(PhrasePairs::read)
+            }
+            LocalPinyinEngine(dictionary.await(), pairs)
+        }
+        englishWords = scope.async(Dispatchers.IO, start = CoroutineStart.LAZY) {
+            assets.open("en_lexicon.tsv").bufferedReader().useLines { lines ->
+                lines.filter { it.isNotBlank() && !it.startsWith('#') }.associate {
+                    val (word, frequency) = it.split('\t')
+                    word to frequency.toInt()
+                }
+            }
+        }
         observeMaterialSetting(Settings.Secure.getUriFor("high_text_contrast_enabled"))
         observeMaterialSetting(Settings.Global.getUriFor(Settings.Global.ANIMATOR_DURATION_SCALE))
         val filter = IntentFilter(PowerManager.ACTION_POWER_SAVE_MODE_CHANGED)
@@ -107,8 +129,14 @@ class SwipeImeService : InputMethodService() {
             if (Build.VERSION.SDK_INT >= 30) {
                 // Edge-to-edge IME windows can extend under the system navigation buttons.
                 setOnApplyWindowInsetsListener { view, insets ->
-                    val bars = insets.getInsets(WindowInsets.Type.navigationBars())
+                    val bars = insets.getInsets(WindowInsets.Type.navigationBars() or WindowInsets.Type.displayCutout())
                     view.setPadding(bars.left, 0, bars.right, bars.bottom)
+                    insets
+                }
+            } else if (Build.VERSION.SDK_INT >= 28) {
+                setOnApplyWindowInsetsListener { view, insets ->
+                    val cutout = insets.displayCutout
+                    view.setPadding(cutout?.safeInsetLeft ?: 0, 0, cutout?.safeInsetRight ?: 0, cutout?.safeInsetBottom ?: 0)
                     insets
                 }
             }
@@ -116,27 +144,27 @@ class SwipeImeService : InputMethodService() {
         strip = bar
         keyboard = board
         panel = body
+        bar.onExpanded = { expanded ->
+            val size = candidateHeight() + if (expanded) board.height else 0
+            bar.layoutParams = bar.layoutParams.apply { height = size }
+            board.visibility = if (expanded) View.GONE else View.VISIBLE
+        }
         bar.onChoose = { word ->
             val snapshot = shown
+            bar.collapse()
             keys?.trySend { choose(word, snapshot) }
         }
-        board.onTap = { key -> keys?.trySend { tap(key) } }
+        board.onTap = { key ->
+            if (key == "LANGUAGE") switchLanguage() else keys?.trySend { tap(key) }
+        }
         board.onGeometry = ::prepareTemplates
+        board.onSwipeStart = { keys?.trySend { startSwipe() } }
         board.onSwipe = { path ->
-            val decoder = geometryDecoder
-            if (decoder != null) keys?.trySend {
-                swipe {
-                    withContext(Dispatchers.Default) {
-                        val pinyin = decoder.await().decode(path)
-                        val words = conversion.await().candidates(pinyin)
-                        val entries = dictionary.await().entries
-                        val first = words.firstOrNull()
-                        val reading = pinyin.firstOrNull { guess ->
-                            entries[guess.pinyin]?.any { it.word == first } == true
-                        } ?: pinyin.firstOrNull()
-                        Choices(words, reading?.pinyin.orEmpty())
-                    }
-                }
+            val english = language == InputLanguage.ENGLISH
+            val decoder = if (english) englishDecoder else geometryDecoder
+            val casing = board.letterCase
+            if (decoder != null && language != InputLanguage.DIRECT) keys?.trySend {
+                swipe { decode(decoder, path, english, casing) }
             }
         }
         refreshMaterial()
@@ -145,11 +173,51 @@ class SwipeImeService : InputMethodService() {
     }
 
     private fun prepareTemplates(centers: Map<Char, Vec2>) {
-        if (centers.isEmpty() || layoutCenters == centers) return
+        if (layoutCenters == centers) return
+        geometryDecoder?.cancel()
+        englishDecoder?.cancel()
         layoutCenters = centers.toMap()
         val snapshot = layoutCenters
-        // A queued stroke retains the deferred for the geometry on which it was captured.
         geometryDecoder = scope.async(Dispatchers.Default) { SwipePinyinDecoder(dictionary.await(), snapshot) }
+        englishDecoder = scope.async(Dispatchers.Default, start = CoroutineStart.LAZY) {
+            SwipePinyinDecoder.english(englishWords.await(), snapshot)
+        }
+    }
+
+    private suspend fun decode(
+        decoder: Deferred<SwipeDecoder>, path: List<Vec2>, english: Boolean, casing: LetterCase
+    ): Choices = withContext(Dispatchers.Default) {
+        val guesses = try {
+            decoder.await().decode(path)
+        } catch (cancelled: CancellationException) {
+            // A layout replacement can cancel its template job while this editing session is still live.
+            currentCoroutineContext().ensureActive()
+            return@withContext Choices()
+        }
+        if (english) {
+            val words = guesses.map { guess ->
+                when (casing) {
+                    LetterCase.LOWER -> guess.pinyin
+                    LetterCase.INITIAL -> guess.pinyin.replaceFirstChar { it.uppercaseChar() }
+                    LetterCase.CAPS -> guess.pinyin.uppercase()
+                }
+            }
+            Choices.words(words)
+        } else {
+            val engine = conversion.await()
+            val spelling = guesses.firstOrNull()?.pinyin.orEmpty()
+            Choices.words(engine.candidates(guesses), engine.displaySpelling(spelling))
+        }
+    }
+
+    private fun switchLanguage() {
+        if (language == InputLanguage.DIRECT) return
+        val next = if (language == InputLanguage.CHINESE) InputLanguage.ENGLISH else InputLanguage.CHINESE
+        language = next
+        preferences.edit().putBoolean("chinese", next == InputLanguage.CHINESE).apply()
+        keyboard?.setChinese(next == InputLanguage.CHINESE)
+        strip?.collapse()
+        keys?.trySend { changeLanguage(next) }
     }
 
     private fun candidateHeight(): Int {
@@ -185,10 +253,16 @@ class SwipeImeService : InputMethodService() {
 
     override fun onStartInputView(info: EditorInfo, restarting: Boolean) {
         super.onStartInputView(info, restarting)
+        language = when {
+            !acceptsChinese(info) -> InputLanguage.DIRECT
+            preferences.getBoolean("chinese", true) -> InputLanguage.CHINESE
+            else -> InputLanguage.ENGLISH
+        }
         beginSession(info, info.initialSelStart, info.initialSelEnd)
+        keyboard?.setChinese(language == InputLanguage.CHINESE)
         val classType = info.inputType and InputType.TYPE_MASK_CLASS
         keyboard?.setSymbols(classType in setOf(InputType.TYPE_CLASS_NUMBER, InputType.TYPE_CLASS_DATETIME, InputType.TYPE_CLASS_PHONE))
-        keyboard?.glideEnabled = acceptsChinese(info)
+        keyboard?.glideEnabled = language != InputLanguage.DIRECT
         keyboard?.previewEnabled = !isPassword(info)
         keyboard?.enterLabel = when (info.imeOptions and EditorInfo.IME_FLAG_NO_ENTER_ACTION) {
             0 -> when (info.imeOptions and EditorInfo.IME_MASK_ACTION) {
@@ -230,8 +304,13 @@ class SwipeImeService : InputMethodService() {
         val connection = currentInputConnection ?: return
         val port = AndroidEditor(connection, info, CursorTracker(start, end))
         editor = port
-        val session = EditorSession(port, acceptsChinese(info), { raw ->
-            withContext(Dispatchers.Default) { conversion.await().candidates(listOf(PinyinCandidate(raw, 1f))) }
+        val session = EditorSession(port, language, { raw ->
+            withContext(Dispatchers.Default) {
+                val engine = conversion.await()
+                Choices(engine.lookup(raw), engine.displaySpelling(raw), query = raw)
+            }
+        }, { context ->
+            withContext(Dispatchers.Default) { conversion.await().predict(context) }
         }, { next -> if (editor === port) showChoices(next) })
         val queue = Channel<suspend EditorSession.() -> Unit>(Channel.UNLIMITED)
         keys = queue
@@ -248,12 +327,13 @@ class SwipeImeService : InputMethodService() {
         keys = null
         editor?.active = false
         editor = null
+        strip?.collapse()
         showChoices(Choices())
     }
 
     private fun showChoices(next: Choices) {
         shown = next
-        strip?.setCandidates(next.words, next.spelling)
+        strip?.setCandidates(next.words, next.spelling, next.prediction)
     }
 
     override fun onUpdateSelection(

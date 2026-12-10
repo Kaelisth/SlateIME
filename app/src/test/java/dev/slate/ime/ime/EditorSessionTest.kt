@@ -1,5 +1,6 @@
 package dev.slate.ime.ime
 
+import dev.slate.ime.engine.WordCandidate
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -10,6 +11,10 @@ class EditorSessionTest {
     private class MemoryEditor : EditorPort {
         var text = ""
         private var composingLength = 0
+        var finishes = 0
+        override fun beforeCursor(length: Int) = text.takeLast(length)
+        override fun finishComposition() { finishes++; composingLength = 0 }
+        override fun moveCursor(direction: Int) = Unit
         override fun compose(text: String): Boolean {
             this.text = this.text.dropLast(composingLength) + text
             composingLength = text.length
@@ -33,14 +38,19 @@ class EditorSessionTest {
 
     private val port = MemoryEditor()
     private var display = Choices()
-    private val session = EditorSession(port, true, { raw ->
-        when (raw) {
-            "ni" -> listOf("你", "泥")
-            "ma" -> listOf("吗")
+    private var renders = 0
+    private val session = EditorSession(port, InputLanguage.CHINESE, { raw ->
+        val rows = when (raw) {
+            "ni" -> listOf(WordCandidate("你", 2), WordCandidate("泥", 2))
+            "ma" -> listOf(WordCandidate("吗", 2))
+            "nijintianzenmeyang" -> listOf(WordCandidate("你今天怎么样", raw.length),
+                WordCandidate("你今天", "nijintian".length))
+            "zenmeyang" -> listOf(WordCandidate("怎么样", raw.length))
             else -> emptyList()
         }
-    }, { display = it })
-    private val hello = Choices(listOf("你好", "拟好"), "nihao")
+        Choices(rows, raw, raw)
+    }, { if (it.endsWith("你")) listOf("好", "今天") else emptyList() }, { display = it; renders++ })
+    private val hello = Choices.words(listOf("你好", "拟好"), "nihao")
 
     @Test fun alternatingTapSwipeTapPreservesBothBoundaries() = runBlocking {
         session.tap("n")
@@ -72,6 +82,7 @@ class EditorSessionTest {
 
     @Test fun cursorOrHostEditCannotDeleteAnUnrelatedWord() = runBlocking {
         session.swipe { hello }
+        session.choose("你好", display)
         port.text = "这里🚗"
         session.tap("BACKSPACE")
         assertEquals("这里", port.text)
@@ -86,6 +97,85 @@ class EditorSessionTest {
         assertEquals("你好n", port.text)
         session.tap("BACKSPACE")
         assertEquals("你好", port.text)
+    }
+
+    @Test fun secondCandidateCommitsAndClearsRawAndSpan() = runBlocking {
+        for (letter in "ni") session.tap(letter.toString())
+        assertEquals(2, renders)
+        session.choose("泥", display)
+        assertEquals("泥", port.text)
+        assertEquals("", session.rawPinyin)
+        assertEquals(1, port.finishes)
+        assertEquals(Choices(), display)
+    }
+
+    @Test fun prefixChoiceCommitsOnlyItsConsumedRange() = runBlocking {
+        for (letter in "nijintianzenmeyang") session.tap(letter.toString())
+        session.choose("你今天", display)
+        assertEquals("你今天zenmeyang", port.text)
+        assertEquals("zenmeyang", session.rawPinyin)
+        assertEquals(listOf("怎么样"), display.words)
+        session.choose("怎么样", display)
+        assertEquals("你今天怎么样", port.text)
+        assertEquals("", session.rawPinyin)
+        assertEquals(Choices(), display)
+    }
+
+    @Test fun enterCommitsLiteralAndOnlyTheNextEnterPerformsAnAction() = runBlocking {
+        for (letter in "ni") session.tap(letter.toString())
+        session.tap("ENTER")
+        assertEquals("ni", port.text)
+        assertEquals("", session.rawPinyin)
+        assertEquals(Choices(), display)
+        assertEquals(1, port.finishes)
+        session.tap("ENTER")
+        assertEquals("ni\n", port.text)
+    }
+
+    @Test fun predictionsReplaceTheConvertedStripAndCanBeCommitted() = runBlocking {
+        session.tap("n"); session.tap("i"); session.tap("SPACE")
+        assertTrue(display.prediction)
+        assertEquals(listOf("好", "今天"), display.words)
+        session.choose("今天", display)
+        assertEquals("你今天", port.text)
+        assertEquals("", session.rawPinyin)
+        session.tap("n"); session.tap("i"); session.tap("SPACE")
+        session.startSwipe()
+        assertEquals(Choices(), display)
+    }
+
+    @Test fun twoCompleteSwipesKeepBothWordsAndUndoOnlyTheSecond() = runBlocking {
+        session.swipe { Choices.words(listOf("你今天")) }
+        session.swipe { Choices.words(listOf("怎么样", "怎样")) }
+        assertEquals("你今天怎么样", port.text)
+        session.choose("怎样", display)
+        assertEquals("你今天怎样", port.text)
+        session.tap("BACKSPACE")
+        assertEquals("你今天", port.text)
+        assertEquals(listOf("怎么样", "怎样"), display.words)
+    }
+
+    @Test fun englishGlidesSeparateWordsAndAttachPunctuation() = runBlocking {
+        session.changeLanguage(InputLanguage.ENGLISH)
+        session.swipe { Choices.words(listOf("Hello")) }
+        session.tap(",")
+        session.swipe { Choices.words(listOf("world", "word")) }
+        session.choose("world", display)
+        session.tap("!")
+        assertEquals("Hello, world!", port.text)
+        session.tap("H"); session.tap("i")
+        assertEquals("Hello, world! Hi", port.text)
+    }
+
+    @Test fun explicitSeparatorIsOnlyInsertedIntoAnActiveChineseReading() = runBlocking {
+        session.tap("SEPARATOR")
+        assertEquals("", port.text)
+        session.tap("x"); session.tap("i")
+        session.tap("SEPARATOR"); session.tap("SEPARATOR")
+        session.tap("a"); session.tap("n")
+        assertEquals("xi'an", session.rawPinyin)
+        session.tap("ENTER")
+        assertEquals("xi'an", port.text)
     }
 
     @Test fun selectionTrackerAcceptsBatchedRepliesAndDetectsManualMoves() {
@@ -114,8 +204,9 @@ class EditorSessionTest {
                 true
             }
         }
-        val typing = EditorSession(reentrant, true, { if (it == "nihao") listOf("你好") else emptyList() },
-            { display = it })
+        val typing = EditorSession(reentrant, InputLanguage.CHINESE, {
+            Choices(if (it == "nihao") listOf(WordCandidate("你好", it.length)) else emptyList(), it, it)
+        }, { emptyList() }, { display = it })
         for (key in "nihao") typing.tap(key.toString())
         assertEquals("nihao", display.spelling)
         assertEquals(listOf("你好"), display.words)
@@ -152,7 +243,8 @@ class EditorSessionTest {
     }
 
     @Test fun passwordFieldSkipsDecodingAndComposition() = runBlocking {
-        val plain = EditorSession(port, false, { error("plain input looked up") }, {})
+        val plain = EditorSession(port, InputLanguage.DIRECT, { error("plain input looked up") },
+            { error("plain field predicted") }, {})
         plain.tap("n")
         plain.swipe { error("plain input decoded") }
         plain.tap("1")
