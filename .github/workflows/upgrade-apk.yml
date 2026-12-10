@@ -1,0 +1,89 @@
+name: Attach upgrade-compatible APK
+
+on:
+  push:
+    branches: [main]
+    paths: ['release-signatures/*.json']
+
+permissions:
+  contents: write
+
+jobs:
+  attach:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: List new version receipts
+        id: receipts
+        shell: bash
+        run: |
+          set -euo pipefail
+          before=$(jq -er '.before' "$GITHUB_EVENT_PATH")
+          if [[ "$before" =~ ^0+$ ]]; then before=$(git hash-object -t tree /dev/null); fi
+          git diff --no-renames --diff-filter=A --name-only -z "$before" "$GITHUB_SHA" \
+            -- ':(glob)release-signatures/*.json' > "$RUNNER_TEMP/receipts"
+          if [[ -s "$RUNNER_TEMP/receipts" ]]; then echo 'added=true' >> "$GITHUB_OUTPUT"; fi
+
+      - name: Verify and attach APKs
+        if: steps.receipts.outputs.added == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          expected_cert=6a93f03844f1064f4a5457da77944fb8474b1543d339a96fd49f2f0c4b5aa78c
+          tools="$ANDROID_HOME/build-tools/35.0.0"
+          if [[ ! -x "$tools/apksigner" ]]; then
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "build-tools;35.0.0"
+          fi
+
+          while IFS= read -r -d '' receipt; do
+            [[ "$receipt" =~ ^release-signatures/(v[0-9]+\.[0-9]+\.[0-9]+)\.json$ ]] || exit 1
+            tag=${BASH_REMATCH[1]}
+            version=${tag#v}
+            apk="SlateIME-$version.apk"
+            dir=$(mktemp -d)
+            id=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" |
+              jq -es --arg tag "$tag" '[.[][] | select(.tag_name == $tag)] |
+                if length == 1 then .[0].id else error("Expected exactly one release for " + $tag) end')
+            assets="repos/$GITHUB_REPOSITORY/releases/$id/assets?per_page=100"
+            gh api --paginate "$assets" | jq -s 'add' > "$dir/assets.json"
+            runner_id=$(jq -er --arg name "SlateIME-$version-ci.apk" '
+              [.[] | select(.name == $name and .state == "uploaded")] |
+              if length == 1 then .[0].id else error("Missing unique runner APK") end' "$dir/assets.json")
+            gh api -H 'Accept: application/octet-stream' \
+              "repos/$GITHUB_REPOSITORY/releases/assets/$runner_id" > "$dir/runner.apk"
+
+            "$tools/apksigner" verify "$dir/runner.apk"
+            python3 tools/release_signature.py apply "$dir/runner.apk" "$receipt" "$dir/$apk" --tag "$tag"
+            "$tools/apksigner" verify --verbose --print-certs "$dir/$apk" > "$dir/verification.txt"
+            grep -Fxq 'Verified using v2 scheme (APK Signature Scheme v2): true' "$dir/verification.txt"
+            grep -Fxq 'Number of signers: 1' "$dir/verification.txt"
+            grep -Fxq "Signer #1 certificate SHA-256 digest: $expected_cert" "$dir/verification.txt"
+            "$tools/aapt2" dump badging "$dir/$apk" > "$dir/badging.txt"
+            grep -Fq "package: name='dev.slate.ime' " "$dir/badging.txt"
+            grep -Fq "versionName='$version'" "$dir/badging.txt"
+            if grep -Fxq application-debuggable "$dir/badging.txt"; then
+              echo "Expected a non-debuggable release build" >&2
+              exit 1
+            fi
+            (cd "$dir" && sha256sum "$apk" > "$apk.sha256")
+
+            for file in "$apk" "$apk.sha256"; do
+              digest="sha256:$(sha256sum "$dir/$file" | cut -d' ' -f1)"
+              previous=$(jq -r --arg name "$file" '.[] | select(.name == $name) | .digest' "$dir/assets.json")
+              if [[ -n "$previous" ]]; then
+                [[ "$previous" == "$digest" ]] || { echo "Conflicting release asset: $file" >&2; exit 1; }
+                continue
+              fi
+              curl --fail-with-body --silent --show-error \
+                -H "Authorization: Bearer $GH_TOKEN" -H 'Content-Type: application/octet-stream' \
+                --data-binary "@$dir/$file" \
+                "https://uploads.github.com/repos/$GITHUB_REPOSITORY/releases/$id/assets?name=$file" |
+                jq -e --arg digest "$digest" '.state == "uploaded" and .digest == $digest'
+            done
+          done < "$RUNNER_TEMP/receipts"
