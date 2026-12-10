@@ -24,7 +24,6 @@ import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.view.WindowInsets
 import android.view.WindowInsetsController
-import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.Button
@@ -262,8 +261,6 @@ class SetupActivity : Activity() {
 
     @Suppress("DEPRECATION")
     private fun configureWindow(root: View) {
-        window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE or
-            WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN)
         val light = resources.getBoolean(R.bool.setup_light_bars)
         if (Build.VERSION.SDK_INT >= 30) {
             window.setDecorFitsSystemWindows(false)
@@ -274,14 +271,7 @@ class SetupActivity : Activity() {
                 val padding = insets.getInsets(WindowInsets.Type.systemBars() or
                     WindowInsets.Type.ime() or WindowInsets.Type.displayCutout())
                 val typing = insets.isVisible(WindowInsets.Type.ime())
-                previewSection.visibility = if (typing) View.GONE else View.VISIBLE
-                val keyboardRaised = typing && padding.bottom > view.paddingBottom
-                view.setPadding(padding.left, padding.top, padding.right, padding.bottom)
-                if (keyboardRaised) view.post {
-                    (view.findFocus() as? EditText)?.let { input ->
-                        input.requestRectangleOnScreen(Rect(0, 0, input.width, input.height), true)
-                    }
-                }
+                applySafeArea(view, padding.left, padding.top, padding.right, padding.bottom, typing)
                 insets
             }
         } else {
@@ -289,10 +279,33 @@ class SetupActivity : Activity() {
             if (light) decor.systemUiVisibility = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or
                 View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
             val visible = Rect()
+            val origin = IntArray(2)
+            // Older decor fits the status bar, navigation bar and cutout. Only pad the
+            // part of the content that still overlaps the IME after the framework lays out.
             root.viewTreeObserver.addOnGlobalLayoutListener {
                 decor.getWindowVisibleDisplayFrame(visible)
-                val typing = decor.height - visible.bottom > dp(100)
-                previewSection.visibility = if (typing) View.GONE else View.VISIBLE
+                decor.getLocationOnScreen(origin)
+                val typing = origin[1] + decor.height - visible.bottom > dp(100)
+                root.getLocationOnScreen(origin)
+                val overlap = (origin[1] + root.height - visible.bottom).coerceAtLeast(0)
+                applySafeArea(root, 0, 0, 0, overlap, typing)
+            }
+        }
+        root.requestApplyInsets()
+    }
+
+    private fun applySafeArea(view: View, left: Int, top: Int, right: Int, bottom: Int, typing: Boolean) {
+        val visibility = if (typing) View.GONE else View.VISIBLE
+        val raised = typing && (previewSection.visibility != visibility || bottom > view.paddingBottom)
+        if (previewSection.visibility != visibility) previewSection.visibility = visibility
+        if (view.paddingLeft != left || view.paddingTop != top || view.paddingRight != right ||
+            view.paddingBottom != bottom
+        ) {
+            view.setPadding(left, top, right, bottom)
+        }
+        if (raised) view.post {
+            (view.findFocus() as? EditText)?.let { input ->
+                input.requestRectangleOnScreen(Rect(0, 0, input.width, input.height), true)
             }
         }
     }
