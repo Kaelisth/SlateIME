@@ -3,7 +3,13 @@ name: Build release APK
 on:
   push:
     tags: ['v*']
+    branches: ['release/v*']
   workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing version tag to build
+        required: true
+        type: string
 
 permissions: {}
 
@@ -13,13 +19,24 @@ concurrency:
 
 jobs:
   build:
-    if: github.ref_type == 'tag'
     runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
     permissions:
       contents: read
     steps:
+      - name: Resolve version tag
+        id: release
+        env:
+          REQUESTED_REF: ${{ inputs.tag || github.ref_name }}
+        run: |
+          tag="${REQUESTED_REF#release/}"
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ steps.release.outputs.tag }}
           persist-credentials: false
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
@@ -33,16 +50,22 @@ jobs:
 
       - name: Check tag, APK signature and checksum
         shell: bash
+        env:
+          RELEASE_TAG: ${{ steps.release.outputs.tag }}
         run: |
           set -euo pipefail
           apk=app/build/outputs/apk/release/app-release-unsigned.apk
           metadata=app/build/outputs/apk/release/output-metadata.json
           version=$(jq -er '.elements | select(length == 1) | .[0].versionName' "$metadata")
-          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$GITHUB_REF_NAME" == "v$version" ]]
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$RELEASE_TAG" == "v$version" ]]
           signer="$ANDROID_HOME/build-tools/35.0.0/apksigner"
           mkdir dist
           name="SlateIME-$version-ci.apk"
-          "$signer" sign --ks "${ANDROID_USER_HOME:-$HOME/.android}/debug.keystore" \
+          staging_key="$RUNNER_TEMP/staging.p12"
+          keytool -genkeypair -keystore "$staging_key" -storetype PKCS12 -storepass android \
+            -keypass android -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10 \
+            -dname "CN=Slate IME staging"
+          "$signer" sign --ks "$staging_key" \
             --ks-pass pass:android --key-pass pass:android --ks-key-alias androiddebugkey \
             --alignment-preserved true --v1-signing-enabled false --v2-signing-enabled true \
             --v3-signing-enabled false --v4-signing-enabled false --out "dist/$name" "$apk"
@@ -72,13 +95,14 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.build.outputs.tag }}
         run: |
           set -euo pipefail
-          apk="SlateIME-${GITHUB_REF_NAME#v}-ci.apk"
+          apk="SlateIME-${RELEASE_TAG#v}-ci.apk"
           sha256sum -c "$apk.sha256"
           # The releases list includes drafts visible to this job.
           id=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" |
-            jq -es --arg tag "$GITHUB_REF_NAME" '
+            jq -es --arg tag "$RELEASE_TAG" '
               [.[][] | select(.tag_name == $tag)] |
               if length == 1 then .[0].id else error("Expected exactly one release for " + $tag) end')
           for file in "$apk" "$apk.sha256"; do
