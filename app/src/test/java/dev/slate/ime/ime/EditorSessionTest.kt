@@ -6,6 +6,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
@@ -238,6 +239,42 @@ class EditorSessionTest {
             oldRelease.complete(Unit)
             latestRelease.complete(Unit)
         }
+    }
+
+    @Test fun predictionAndBackspaceEachReplaceTheStripInOnePublication() = runBlocking {
+        val release = Channel<Unit>(Channel.UNLIMITED)
+        val rendered = mutableListOf<Choices>()
+        val typing = EditorSession(port, InputLanguage.CHINESE, { raw ->
+            release.receive()
+            val word = if (raw == "ni") "你" else "嗯"
+            Choices(listOf(WordCandidate(word, raw.length)), raw, raw)
+        }, { listOf("今天") }, rendered::add, this)
+        typing.swipe { hello }
+        typing.choose("你好", rendered.last())
+        val prediction = rendered.last()
+        assertTrue(prediction.prediction)
+        val beforeTyping = rendered.size
+
+        typing.tap("n")
+        yield()
+        typing.choose("今天", prediction)
+        assertEquals("你好n", port.text)
+        assertEquals(beforeTyping, rendered.size)
+        release.send(Unit); yield()
+        assertEquals(listOf("n"), rendered.drop(beforeTyping).map { it.query })
+
+        typing.tap("i")
+        release.send(Unit); yield()
+        val longer = rendered.last()
+        assertEquals("ni", longer.query)
+        val beforeBackspace = rendered.size
+        typing.tap("BACKSPACE")
+        yield()
+        typing.choose("你", longer)
+        assertEquals("你好n", port.text)
+        assertEquals(beforeBackspace, rendered.size)
+        release.send(Unit); yield()
+        assertEquals(listOf("n"), rendered.drop(beforeBackspace).map { it.query })
     }
 
     @Test fun backspaceAndLiteralEnterRunWhileCandidateWorkIsBlocked() = runBlocking {

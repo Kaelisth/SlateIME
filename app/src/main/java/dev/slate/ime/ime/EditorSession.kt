@@ -192,9 +192,6 @@ internal class EditorSession(
             display(lookup(value))
             return
         }
-        if (choices.items.isNotEmpty() && (choices.query.isEmpty() || !value.startsWith(choices.query))) {
-            display(Choices())
-        }
         // Host composition is immediate. The serial editing worker only awaits a lookup when
         // confirming this buffer; newer keystrokes supersede it without waiting for old CPU work.
         pendingLookup = scope.async {
