@@ -69,6 +69,7 @@ class SwipeImeService : InputMethodService() {
     private var shown = Choices()
     private var keys: Channel<suspend EditorSession.() -> Unit>? = null
     private var worker: Job? = null
+    private val lookupDispatcher = Dispatchers.Default.limitedParallelism(1)
     private var editor: AndroidEditor? = null
     private val settingsObserver = object : ContentObserver(Handler(Looper.getMainLooper())) {
         override fun onChange(selfChange: Boolean) = refreshMaterial()
@@ -304,18 +305,19 @@ class SwipeImeService : InputMethodService() {
         val connection = currentInputConnection ?: return
         val port = AndroidEditor(connection, info, CursorTracker(start, end))
         editor = port
-        val session = EditorSession(port, language, { raw ->
-            withContext(Dispatchers.Default) {
-                val engine = conversion.await()
-                Choices(engine.lookup(raw), engine.displaySpelling(raw), query = raw)
-            }
-        }, { context ->
-            withContext(Dispatchers.Default) { conversion.await().predict(context) }
-        }, { next -> if (editor === port) showChoices(next) })
         val queue = Channel<suspend EditorSession.() -> Unit>(Channel.UNLIMITED)
         keys = queue
-        // Preserve tap / swipe / tap order while each decoder suspends off the main thread.
         worker = scope.launch {
+            val session = EditorSession(port, language, { raw ->
+                val engine = conversion.await()
+                withContext(lookupDispatcher) {
+                    val candidates = engine.lookup(raw)
+                    currentCoroutineContext().ensureActive()
+                    Choices(candidates, engine.displaySpelling(raw), query = raw)
+                }
+            }, { context ->
+                withContext(Dispatchers.Default) { conversion.await().predict(context) }
+            }, { next -> if (editor === port) showChoices(next) }, queryScope = this)
             for (command in queue) session.command()
         }
     }

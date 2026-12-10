@@ -1,6 +1,11 @@
 package dev.slate.ime.ime
 
 import dev.slate.ime.engine.WordCandidate
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.async
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 
 /** Positions and consumed prefixes use the editor's UTF-16 convention. */
 internal interface EditorPort {
@@ -35,11 +40,13 @@ internal class EditorSession(
     private var language: InputLanguage,
     private val lookup: suspend (String) -> Choices,
     private val predict: suspend (String) -> List<String>,
-    private val render: (Choices) -> Unit
+    private val render: (Choices) -> Unit,
+    private val queryScope: CoroutineScope? = null
 ) {
     var rawPinyin = ""
         private set
     private var choices = Choices()
+    private var pendingLookup: Deferred<Choices>? = null
     private data class Stroke(
         val word: String, val prefix: String, val options: Choices, val composing: Boolean
     ) {
@@ -68,7 +75,7 @@ internal class EditorSession(
         when (key) {
             "BACKSPACE" -> backspace()
             "SPACE" -> when {
-                rawPinyin.isNotEmpty() -> selectTyped(choices.items.firstOrNull() ?: WordCandidate(rawPinyin, rawPinyin.length))
+                rawPinyin.isNotEmpty() -> selectTyped(currentTypedChoices().items.firstOrNull() ?: WordCandidate(rawPinyin, rawPinyin.length))
                 stroke?.composing == true && language == InputLanguage.CHINESE -> {
                     if (confirmStroke()) showPredictions()
                 }
@@ -77,7 +84,7 @@ internal class EditorSession(
             "ENTER" -> {
                 if (rawPinyin.isNotEmpty()) {
                     if (editor.commit(rawPinyin)) {
-                        rawPinyin = ""
+                        endRaw()
                         editor.finishComposition()
                     } else return
                 } else if (stroke?.composing == true) {
@@ -124,14 +131,15 @@ internal class EditorSession(
 
     suspend fun choose(word: String, shown: Choices) {
         val selected = shown.items.firstOrNull { it.text == word } ?: return
-        if (shown != choices) {
-            // A new letter may already be queued when the user taps the still-visible strip.
-            if (shown.query.isEmpty() || !rawPinyin.startsWith(shown.query)) return
-            selectTyped(selected)
+        if (rawPinyin.isNotEmpty()) {
+            // A visible prefix remains selectable while the longer spelling is being looked up.
+            if (selected.consumed in 1..shown.query.length && rawPinyin.startsWith(shown.query)) {
+                selectTyped(selected)
+            }
             return
         }
+        if (shown !== choices || shown.query.isNotEmpty()) return
         when {
-            rawPinyin.isNotEmpty() -> selectTyped(selected)
             shown.prediction -> {
                 abandonUndo()
                 if (editor.commit(word)) {
@@ -164,20 +172,45 @@ internal class EditorSession(
         val rest = rawPinyin.drop(selected.consumed).trimStart('\'')
         if (!editor.commit(selected.text)) return
         editor.finishComposition()
-        rawPinyin = ""
+        endRaw()
         remember(selected.text)
         if (rest.isEmpty()) showPredictions() else setRaw(rest)
     }
 
     private suspend fun setRaw(value: String) {
         if (!editor.compose(value)) return
+        pendingLookup?.cancel()
+        pendingLookup = null
         rawPinyin = value
         if (value.isEmpty()) {
             editor.finishComposition()
             display(Choices())
-        } else {
-            display(lookup(value))
+            return
         }
+        val scope = queryScope
+        if (scope == null) {
+            display(lookup(value))
+            return
+        }
+        if (choices.items.isNotEmpty() && (choices.query.isEmpty() || !value.startsWith(choices.query))) {
+            display(Choices())
+        }
+        // Host composition is immediate. The serial editing worker only awaits a lookup when
+        // confirming this buffer; newer keystrokes supersede it without waiting for old CPU work.
+        pendingLookup = scope.async {
+            val result = lookup(value)
+            currentCoroutineContext().ensureActive()
+            if (rawPinyin == value) display(result)
+            result
+        }
+    }
+
+    private suspend fun currentTypedChoices(): Choices = pendingLookup?.await() ?: choices
+
+    private fun endRaw() {
+        pendingLookup?.cancel()
+        pendingLookup = null
+        rawPinyin = ""
     }
 
     private suspend fun backspace() {
@@ -210,7 +243,7 @@ internal class EditorSession(
         return last.isLetterOrDigit() || last in ".,!?;:)]"
     }
 
-    private fun insertLiteral(key: String) {
+    private suspend fun insertLiteral(key: String) {
         if (!finishPending()) return
         val separate = language == InputLanguage.ENGLISH && autoSpace &&
             key.firstOrNull()?.isLetterOrDigit() == true
@@ -237,13 +270,13 @@ internal class EditorSession(
         return true
     }
 
-    private fun finishPending(): Boolean {
+    private suspend fun finishPending(): Boolean {
         if (rawPinyin.isNotEmpty()) {
             // Switching mode or starting another word confirms the entire existing buffer.
-            val text = choices.items.firstOrNull { it.consumed == rawPinyin.length }?.text ?: rawPinyin
+            val text = currentTypedChoices().items.firstOrNull { it.consumed == rawPinyin.length }?.text ?: rawPinyin
             if (!editor.commit(text)) return false
             editor.finishComposition()
-            rawPinyin = ""
+            endRaw()
             remember(text)
         }
         return finishPreviousStroke()

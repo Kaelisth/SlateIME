@@ -1,7 +1,16 @@
 package dev.slate.ime.ime
 
 import dev.slate.ime.engine.WordCandidate
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.yield
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -176,6 +185,132 @@ class EditorSessionTest {
         assertEquals("xi'an", session.rawPinyin)
         session.tap("ENTER")
         assertEquals("xi'an", port.text)
+    }
+
+    @Test fun coldLookupDoesNotBlockFastTypingAndSpaceUsesOnlyTheLatestQuery() = runBlocking {
+        val oldStarted = CompletableDeferred<Unit>()
+        val oldRelease = CompletableDeferred<Unit>()
+        val latestStarted = CompletableDeferred<Unit>()
+        val latestRelease = CompletableDeferred<Unit>()
+        val rendered = mutableListOf<Choices>()
+        val started = mutableListOf<String>()
+        val raw = "nijintianzenmeyang"
+        val typing = EditorSession(port, InputLanguage.CHINESE, { query ->
+            started.add(query)
+            when (query) {
+                "n" -> {
+                    oldStarted.complete(Unit)
+                    // Simulate CPU work that has already begun and cannot stop immediately.
+                    withContext(NonCancellable) { oldRelease.await() }
+                }
+                raw -> { latestStarted.complete(Unit); latestRelease.await() }
+            }
+            Choices(listOf(WordCandidate(if (query == raw) "你今天怎么样" else "旧", query.length)), query, query)
+        }, { emptyList() }, rendered::add, this)
+        try {
+            withTimeout(3000) {
+                typing.tap("n")
+                oldStarted.await()
+                for (key in raw.drop(1)) typing.tap(key.toString())
+                assertEquals(raw, port.text)
+                latestStarted.await()
+                val space = launch { typing.tap("SPACE") }
+                yield()
+                assertFalse(space.isCompleted)
+                assertEquals(raw, port.text)
+                latestRelease.complete(Unit)
+                space.join()
+                assertEquals("你今天怎么样", port.text)
+                assertEquals(Choices(), rendered.last())
+                typing.swipe { Choices.words(listOf("明天")) }
+                val second = Choices.words(listOf("见", "件"))
+                typing.swipe { second }
+                oldRelease.complete(Unit)
+                yield()
+                assertEquals(listOf("n", raw), started)
+                assertEquals(listOf(raw), rendered.map { it.query }.filter { it.isNotEmpty() })
+                assertEquals(second, rendered.last())
+                assertEquals("你今天怎么样明天见", port.text)
+                typing.tap("BACKSPACE")
+                assertEquals("你今天怎么样明天", port.text)
+            }
+        } finally {
+            oldRelease.complete(Unit)
+            latestRelease.complete(Unit)
+        }
+    }
+
+    @Test fun backspaceAndLiteralEnterRunWhileCandidateWorkIsBlocked() = runBlocking {
+        val release = CompletableDeferred<Unit>()
+        val began = CompletableDeferred<Unit>()
+        val results = mutableListOf<Choices>()
+        val typing = EditorSession(port, InputLanguage.CHINESE, { raw ->
+            began.complete(Unit)
+            withContext(NonCancellable) { release.await() }
+            Choices(listOf(WordCandidate("旧", raw.length)), raw, raw)
+        }, { emptyList() }, results::add, this)
+        try {
+            withTimeout(3000) {
+                typing.tap("n"); typing.tap("i"); began.await()
+                typing.tap("h"); typing.tap("BACKSPACE")
+                assertEquals("ni", port.text)
+                typing.tap("ENTER")
+                assertEquals("ni", port.text)
+                assertEquals("", typing.rawPinyin)
+                typing.tap("ENTER")
+                assertEquals("ni\n", port.text)
+            }
+        } finally { release.complete(Unit) }
+        yield()
+        assertTrue(results.all { it.items.isEmpty() })
+    }
+
+    @Test fun selectingVisiblePrefixKeepsNewerLettersAndDropsItsObsoleteQuery() = runBlocking {
+        val release = CompletableDeferred<Unit>()
+        val inFlight = CompletableDeferred<Unit>()
+        val log = mutableListOf<Choices>()
+        val typing = EditorSession(port, InputLanguage.CHINESE, { query ->
+            if (query == "nihao") {
+                inFlight.complete(Unit)
+                withContext(NonCancellable) { release.await() }
+            }
+            val word = mapOf("ni" to "你", "hao" to "好")[query] ?: "旧"
+            Choices(listOf(WordCandidate(word, query.length)), query, query)
+        }, { emptyList() }, log::add, this)
+        try {
+            withTimeout(3000) {
+                typing.tap("n"); typing.tap("i"); yield()
+                val prefix = log.last()
+                for (key in "hao") typing.tap(key.toString())
+                inFlight.await()
+                typing.choose("你", prefix)
+                assertEquals("你hao", port.text)
+                typing.tap("SPACE")
+                assertEquals("你好", port.text)
+            }
+        } finally { release.complete(Unit) }
+        yield()
+        assertFalse(log.any { it.query == "nihao" })
+    }
+
+    @Test fun stoppedSessionCannotPublishAfterEditorSwitch() = runBlocking {
+        val child = CoroutineScope(coroutineContext + Job(coroutineContext[Job]))
+        val release = CompletableDeferred<Unit>()
+        val began = CompletableDeferred<Unit>()
+        val results = mutableListOf<Choices>()
+        val typing = EditorSession(port, InputLanguage.CHINESE, { raw ->
+            began.complete(Unit)
+            withContext(NonCancellable) { release.await() }
+            Choices(listOf(WordCandidate("旧", raw.length)), raw, raw)
+        }, { emptyList() }, results::add, child)
+        try {
+            withTimeout(3000) { typing.tap("n"); began.await() }
+        } finally {
+            child.cancel()
+            release.complete(Unit)
+        }
+        child.coroutineContext[Job]!!.join()
+        assertTrue(results.isEmpty())
     }
 
     @Test fun selectionTrackerAcceptsBatchedRepliesAndDetectsManualMoves() {
