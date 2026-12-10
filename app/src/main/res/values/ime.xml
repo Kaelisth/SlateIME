@@ -1,0 +1,10 @@
+<resources>
+    <string name="ime_subtype">中文 · 全拼</string>
+    <style name="SlateImeWindowBase" parent="@android:style/Theme.InputMethod">
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:windowIsTranslucent">true</item>
+        <item name="android:windowNoTitle">true</item>
+        <item name="android:backgroundDimEnabled">false</item>
+    </style>
+    <style name="SlateImeWindow" parent="SlateImeWindowBase" />
+</resources>

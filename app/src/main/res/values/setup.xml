@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">砚键</string>
+    <item type="id" name="slate_test_input"/>
+    <color name="setup_paper">#F6F5F2</color>
+    <color name="setup_ink">#252624</color>
+    <color name="setup_muted">#555651</color>
+    <color name="setup_line">#C4C5BE</color>
+    <color name="setup_field">#FCFCF9</color>
+    <color name="launcher_base">#333733</color>
+    <bool name="setup_light_bars">true</bool>
+
+    <style name="Theme.Slate.Setup" parent="@android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:fontFamily">sans-serif</item>
+        <item name="android:windowBackground">@color/setup_paper</item>
+        <item name="android:colorAccent">@color/setup_ink</item>
+        <item name="android:colorControlActivated">@color/setup_ink</item>
+        <item name="android:textColorPrimary">@color/setup_ink</item>
+        <item name="android:textColorSecondary">@color/setup_muted</item>
+        <item name="android:windowLightStatusBar">@bool/setup_light_bars</item>
+        <item name="android:statusBarColor">@color/setup_paper</item>
+        <item name="android:navigationBarColor">@color/setup_paper</item>
+        <item name="android:windowActionModeOverlay">true</item>
+    </style>
+</resources>

@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="setup_paper">#20211F</color>
+    <color name="setup_ink">#F0F0EB</color>
+    <color name="setup_muted">#B6B7AF</color>
+    <color name="setup_line">#575952</color>
+    <color name="setup_field">#292A27</color>
+    <bool name="setup_light_bars">false</bool>
+</resources>

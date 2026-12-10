@@ -1,0 +1,5 @@
+<resources>
+    <style name="SlateImeWindow" parent="SlateImeWindowBase">
+        <item name="android:windowBackgroundBlurRadius">20dp</item>
+    </style>
+</resources>
