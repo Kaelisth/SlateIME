@@ -132,12 +132,17 @@ class CandidateBarView(context: Context) : LinearLayout(context) {
         adapter.notifyDataSetChanged()
     }
 
-    fun setCandidates(items: List<String>, spelling: String) {
-        val changed = candidates != items || source.text.toString() != spelling
+    fun setCandidates(items: List<String>, spelling: String, prediction: Boolean = false) {
+        val label = if (prediction && items.isNotEmpty()) "联想" else spelling
+        val changed = candidates != items || source.text.toString() != label
         candidates = items
-        source.text = spelling
-        source.contentDescription = if (spelling.isEmpty()) null else "拼音 $spelling"
-        source.visibility = if (spelling.isEmpty()) GONE else VISIBLE
+        source.text = label
+        source.contentDescription = when {
+            label.isEmpty() -> null
+            prediction -> "联想候选"
+            else -> "拼音 $spelling"
+        }
+        source.visibility = if (label.isEmpty()) GONE else VISIBLE
         for (i in items.indices) {
             val choice = if (i < words.childCount) {
                 words.getChildAt(i) as Choice
