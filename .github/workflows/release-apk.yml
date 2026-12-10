@@ -1,0 +1,93 @@
+name: Publish Debug APK
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: release-apk-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Test, lint and build
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.0"
+          ./gradlew --no-daemon testDebugUnitTest lintDebug assembleDebug
+
+      - name: Check tag, APK signature and checksum
+        shell: bash
+        run: |
+          set -euo pipefail
+          apk=app/build/outputs/apk/debug/app-debug.apk
+          metadata=app/build/outputs/apk/debug/output-metadata.json
+          version=$(jq -er '.elements | select(length == 1) | .[0].versionName' "$metadata")
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$GITHUB_REF_NAME" == "v$version" ]]
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose --print-certs "$apk"
+          mkdir dist
+          name="SlateIME-$version-debug.apk"
+          cp "$apk" "dist/$name"
+          (cd dist && sha256sum "$name" > "$name.sha256")
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-files
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-files
+          path: dist
+
+      - name: Attach verified files to the existing tag release
+        working-directory: dist
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          apk="SlateIME-${GITHUB_REF_NAME#v}-debug.apk"
+          sha256sum -c "$apk.sha256"
+          # The releases list includes drafts visible to this job.
+          id=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" |
+            jq -es --arg tag "$GITHUB_REF_NAME" '
+              [.[][] | select(.tag_name == $tag)] |
+              if length == 1 then .[0].id else error("Expected exactly one release for " + $tag) end')
+          for file in "$apk" "$apk.sha256"; do
+            digest="sha256:$(sha256sum "$file" | cut -d' ' -f1)"
+            existing=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases/$id/assets?per_page=100" |
+              jq -r --arg name "$file" '.[] | select(.name == $name) | .digest')
+            if [[ -n "$existing" ]]; then
+              [[ "$existing" == "$digest" ]] || { echo "Release already has a different $file" >&2; exit 1; }
+              continue
+            fi
+            curl --fail-with-body --silent --show-error \
+              -H "Authorization: Bearer $GH_TOKEN" -H 'Content-Type: application/octet-stream' \
+              --data-binary "@$file" \
+              "https://uploads.github.com/repos/$GITHUB_REPOSITORY/releases/$id/assets?name=$file" |
+              jq -e --arg digest "$digest" '.state == "uploaded" and .digest == $digest'
+          done
