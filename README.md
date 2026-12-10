@@ -33,7 +33,7 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 ./gradlew assembleRelease lintRelease
 ```
 
-GitHub Release 的 `SlateIME-版本号.apk` 面向安装和覆盖升级，使用延续 v0.1 的开发签名。`-debug.apk` 文件由该次 GitHub runner 使用临时调试签名生成。发布流程离线重签后一并验证 APK 内容摘要和证书。Release 构建启用 R8 与资源压缩，产物为 `app/build/outputs/apk/release/app-release-unsigned.apk`，分发前需要签名。覆盖安装要求新旧签名一致。仓库仅跟踪源码，发布文件位于 GitHub Releases。
+推荐安装 GitHub Release 的 **`SlateIME-版本号.apk`**。它启用了 R8 和资源压缩，使用 v0.1 起沿用的开发者签名，支持覆盖升级。名为 `-ci.apk` 的中间产物使用该次 GitHub runner 的临时签名。发布流程只传递公开签名块，同时核对 APK 内容摘要和证书。Release 构建启用 R8 与资源压缩，产物为 `app/build/outputs/apk/release/app-release-unsigned.apk`，分发前需要签名。覆盖安装要求新旧签名一致。仓库仅跟踪源码，发布文件位于 GitHub Releases。
 
 ## 工程索引
 
