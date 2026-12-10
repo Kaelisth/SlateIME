@@ -35,6 +35,17 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 
 推荐安装 GitHub Release 的 **`SlateIME-版本号.apk`**。它启用了 R8 和资源压缩，使用 v0.1 起沿用的开发者签名，支持覆盖升级。名为 `-ci.apk` 的中间产物使用该次 GitHub runner 的临时签名。发布流程只传递公开签名块，同时核对 APK 内容摘要和证书。Release 构建启用 R8 与资源压缩，产物为 `app/build/outputs/apk/release/app-release-unsigned.apk`，分发前需要签名。覆盖安装要求新旧签名一致。仓库仅跟踪源码，发布文件位于 GitHub Releases。
 
+### 维护者发布
+
+先创建对应版本的 Release 草稿，再推送与应用版本一致的 `vX.Y.Z` 标签。`.github/workflows/release-apk.yml` 会运行单测和 Lint，并上传采用临时签名的 R8 构建。下载该 `-ci.apk`，在本地用沿用的密钥和 Android Build Tools 的 `apksigner` 重签，保留 ZIP 对齐并仅启用 v2 签名。随后生成公开签名记录：
+
+```sh
+mkdir -p release-signatures
+python3 tools/release_signature.py extract runner.apk signed.apk release-signatures/vX.Y.Z.json --tag vX.Y.Z
+```
+
+将新记录提交到 `main` 后，`.github/workflows/upgrade-apk.yml` 会复原并验证可升级 APK，核对 SHA-256、开发者证书、应用 ID、版本和调试标记，再将它附加到同一个 Release。签名私钥留在签名机器上。
+
 ## 工程索引
 
 Kotlin 源码路径相对于 `app/src/main/java/dev/slate/ime/`。
