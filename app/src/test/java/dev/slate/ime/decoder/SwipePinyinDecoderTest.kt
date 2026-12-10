@@ -124,6 +124,19 @@ class SwipePinyinDecoderTest {
         }
     }
 
+    @Test fun unseenContinuousGesturesConvertAllTheWayToChinese() {
+        val keys = keyboard()
+        val decoder = SwipePinyinDecoder(assetLexicon, keys)
+        val engine = LocalPinyinEngine(assetLexicon)
+        for ((spelling, expected) in mapOf(
+            "ni'jin'tian'zen'me'yang" to "你今天怎么样",
+            "wo'ming'tian'qu'xue'xiao" to "我明天去学校"
+        )) {
+            val path = trace(spelling, keys, seed = 1, scatter = 0.52f, rounding = 0.07f)
+            assertTrue(expected in engine.candidates(decoder.decode(path)).take(3))
+        }
+    }
+
     @Test fun foldbacksAndStraightShortWordsStayDistinct() {
         val keys = keyboard()
         val decoder = SwipePinyinDecoder(assetLexicon, keys)
