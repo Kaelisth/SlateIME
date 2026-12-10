@@ -61,7 +61,7 @@ class KeyboardView(context: Context) : ViewGroup(context) {
     private var faces: Array<RectF> = emptyArray()
     private val labels = Paint(Paint.ANTI_ALIAS_FLAG).apply { textAlign = Paint.Align.CENTER }
     private val actions = Paint(Paint.ANTI_ALIAS_FLAG).apply { textAlign = Paint.Align.CENTER }
-    private val hints = Paint(Paint.ANTI_ALIAS_FLAG).apply { textAlign = Paint.Align.RIGHT }
+    private val hints = Paint(Paint.ANTI_ALIAS_FLAG).apply { textAlign = Paint.Align.CENTER }
     private val tabs = Paint(Paint.ANTI_ALIAS_FLAG).apply { textAlign = Paint.Align.CENTER }
     private val languageInk = Paint(Paint.ANTI_ALIAS_FLAG)
     private var languageWidth = 0f
@@ -260,7 +260,7 @@ class KeyboardView(context: Context) : ViewGroup(context) {
                 val normalBase = if (small) actionBaseline else baseline
                 val offset = if (key.secondary.isNotEmpty()) 2f * density else 0f
                 canvas.drawText(label, rect.centerX(), rect.centerY() + normalBase + offset, paint)
-                if (key.secondary.isNotEmpty()) canvas.drawText(key.secondary, rect.right - 4f * density,
+                if (key.secondary.isNotEmpty()) canvas.drawText(key.secondary, rect.centerX(),
                     rect.top + hints.textSize, hints)
                 if (key.selected) {
                     glyph.color = theme.secondaryText
