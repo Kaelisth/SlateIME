@@ -15,7 +15,10 @@ internal class KeyboardAccessibility(
     private val host: KeyboardView,
     private val layout: () -> KeyboardLayout,
     private val clickKey: (Int) -> Unit,
-    private val enterLabel: () -> String
+    private val longKey: (Int) -> Boolean,
+    private val moveCursor: (Int) -> Unit,
+    private val enterLabel: () -> String,
+    private val chinese: () -> Boolean
 ) : AccessibilityNodeProvider() {
     var focusedKey = -1
         private set
@@ -23,7 +26,12 @@ internal class KeyboardAccessibility(
     private val service = host.context.getSystemService(Context.ACCESSIBILITY_SERVICE) as AccessibilityManager
 
     private fun description(key: KeyGeometry) = when (key.token) {
-        KeyboardLayout.MODE -> if (key.label == "123") "数字和符号" else "拼音字母"
+        KeyboardLayout.NUMBERS -> "数字键盘"
+        KeyboardLayout.SYMBOLS -> "符号键盘"
+        KeyboardLayout.LANGUAGE -> if (chinese()) "中文，切换到英文" else "英文，切换到中文"
+        KeyboardLayout.SHIFT -> if (key.label == "Caps") "大写锁定" else "切换大小写"
+        KeyboardLayout.PAGE -> "下一页，当前 ${key.label.substringBefore(' ')}"
+        KeyboardLayout.SPACE -> "空格"
         KeyboardLayout.ENTER -> enterLabel()
         else -> key.label
     }
@@ -48,6 +56,16 @@ internal class KeyboardAccessibility(
             isVisibleToUser = host.isShown
             isFocusable = true
             isClickable = true
+            isSelected = key.selected
+            val alternate = key.secondary.isNotEmpty() || key.token == KeyboardLayout.SHIFT
+            isLongClickable = alternate
+            if (alternate) addAction(AccessibilityNodeInfo.AccessibilityAction(
+                AccessibilityNodeInfo.ACTION_LONG_CLICK, if (key.secondary.isEmpty()) "大写锁定" else key.secondary
+            ))
+            if (key.token == KeyboardLayout.SPACE) {
+                addAction(AccessibilityNodeInfo.AccessibilityAction(AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD, "光标左移"))
+                addAction(AccessibilityNodeInfo.AccessibilityAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD, "光标右移"))
+            }
             isAccessibilityFocused = virtualViewId == focusedKey
             addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_CLICK)
             addAction(if (isAccessibilityFocused) AccessibilityNodeInfo.AccessibilityAction.ACTION_CLEAR_ACCESSIBILITY_FOCUS
@@ -72,6 +90,11 @@ internal class KeyboardAccessibility(
             AccessibilityNodeInfo.ACTION_CLICK -> {
                 send(virtualViewId, AccessibilityEvent.TYPE_VIEW_CLICKED)
                 clickKey(virtualViewId)
+            }
+            AccessibilityNodeInfo.ACTION_LONG_CLICK -> return longKey(virtualViewId)
+            AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD, AccessibilityNodeInfo.ACTION_SCROLL_FORWARD -> {
+                if (layout().keys[virtualViewId].token != KeyboardLayout.SPACE) return false
+                moveCursor(if (action == AccessibilityNodeInfo.ACTION_SCROLL_FORWARD) 1 else -1)
             }
             AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS -> {
                 if (focusedKey == virtualViewId) return false

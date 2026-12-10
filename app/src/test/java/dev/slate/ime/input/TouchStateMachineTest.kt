@@ -53,7 +53,72 @@ class TouchStateMachineTest {
 
     @Test fun draggingOffAnActionKeyCancelsThatAction() {
         machine.press(99f, 30f, key, glide = false)
-        assertFalse(machine.move(102f, 30f))
+        assertFalse(machine.move(140f, 30f))
         assertEquals(Result.NONE, machine.release(50f, 30f))
+    }
+
+    @Test fun actionKeyAllowsThirtyFivePercentEdgeSlop() {
+        machine.press(98f, 50f, key, glide = false)
+        assertEquals(Result.TAP, machine.release(132f, 50f))
+    }
+
+    @Test fun verticalFlickWinsInsideTheFirstLetter() {
+        machine.press(52f, 65f, key, secondary = true)
+        assertFalse(machine.move(54f, 22f))
+        assertEquals(State.FLICK, machine.state)
+        assertEquals(Result.SECONDARY, machine.release(53f, 16f))
+    }
+
+    @Test fun crossingAnotherLetterConvertsEvenAnArmedFlickToGlide() {
+        machine.press(52f, 65f, key, secondary = true)
+        machine.move(50f, 24f)
+        assertTrue(machine.move(48f, -12f, otherLetter = true))
+        assertEquals(State.SWIPING, machine.state)
+        assertEquals(Result.NONE, machine.hold())
+        assertEquals(Result.SWIPE, machine.release(51f, 55f))
+    }
+
+    @Test fun holdingAlternateEmitsOnceAndSuppressesTap() {
+        machine.press(30f, 50f, key, secondary = true)
+        assertEquals(Result.SECONDARY, machine.hold())
+        assertEquals(Result.NONE, machine.hold())
+        assertEquals(Result.NONE, machine.release(30f, 50f))
+    }
+
+    @Test fun onlyBackspaceRepeatsAndLiftingDoesNotDeleteAgain() {
+        machine.press(50f, 30f, key, glide = false, delete = true)
+        repeat(4) { assertEquals(Result.DELETE, machine.hold()) }
+        assertEquals(Result.NONE, machine.release(51f, 31f))
+        assertEquals(Result.NONE, machine.hold())
+        machine.press(50f, 30f, key, glide = false, delete = true)
+        machine.hold()
+        machine.move(150f, 40f)
+        assertEquals(Result.NONE, machine.hold())
+    }
+
+    @Test fun spaceDragCountsWholeStepsAndCanReverse() {
+        machine.press(35f, 35f, key, glide = false, space = true)
+        machine.move(50f, 35f)
+        assertEquals(0, machine.cursorSteps(50f))
+        machine.move(110f, 36f)
+        assertEquals(2, machine.cursorSteps(110f))
+        assertEquals(0, machine.cursorSteps(112f))
+        assertEquals(-1, machine.cursorSteps(68f))
+        assertEquals(Result.NONE, machine.release(68f, 35f))
+        machine.press(35f, 35f, key, glide = false, space = true)
+        assertEquals(Result.TAP, machine.release(52f, 38f))
+    }
+
+    @Test fun overlappingThumbsResolveInDownOrderWithoutStealingASwipe() {
+        machine.press(20f, 30f, key, id = 4, secondary = true)
+        assertFalse(machine.canRollTo(4))
+        assertTrue(machine.canRollTo(5))
+        assertEquals(Result.TAP, machine.release(22f, 29f))
+        machine.press(61f, 30f, key, id = 5, secondary = true)
+        assertEquals(5, machine.pointer)
+        machine.move(115f, 48f, otherLetter = true)
+        assertFalse(machine.canRollTo(4))
+        assertEquals(Result.SWIPE, machine.release(116f, 48f))
+        assertEquals(-1, machine.pointer)
     }
 }
