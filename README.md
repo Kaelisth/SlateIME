@@ -2,7 +2,7 @@
 
 Android 8.0–15（API 26–35）中文全拼输入法。点按和滑行共用同一副 QWERTY 键位。词表、模板和转换引擎随 APK 安装，轨迹只在内存中处理。应用仅声明普通振动权限。
 
-[下载 v0.1.0 Debug APK](https://github.com/Kaelisth/SlateIME/releases/download/v0.1.0/SlateIME-debug.apk) · [查看发布说明和 SHA-256](https://github.com/Kaelisth/SlateIME/releases/tag/v0.1.0)
+[下载 v0.1.0 Debug APK](https://github.com/Kaelisth/SlateIME/raw/refs/heads/main/downloads/v0.1.0/SlateIME-debug.apk) · [查看发布说明和 SHA-256](https://github.com/Kaelisth/SlateIME/releases/tag/v0.1.0)
 
 ## 在手机上使用
 
