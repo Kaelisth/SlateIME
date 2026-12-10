@@ -19,11 +19,17 @@ class LocalPinyinEngine(
 
     override fun lookup(raw: String): List<WordCandidate> {
         val input = normalize(raw) ?: return emptyList()
-        // Offer a consumable prefix for unusually large buffers; the editor keeps the suffix verbatim.
-        val window = if (input.length <= 256) input else {
-            val cut = input.lastIndexOf('\'', 255).takeIf { it >= 127 }?.plus(1) ?: 256
-            input.substring(0, cut)
-        }
+        if (input.length <= RICH_SEARCH_LIMIT) return lookupWindow(input)
+        val sentence = longSentence(input, shortcuts = false) ?: longSentence(input, shortcuts = true)
+            ?: return lookupWindow(input.take(RICH_SEARCH_LIMIT))
+        val head = sentence.prefixes.lastOrNull { it.consumed <= RICH_SEARCH_LIMIT }?.consumed
+            ?: index.matches(input, 0, shortcuts = false, complete = false, locked = explicitSyllables(input))
+                .edges.asSequence().map { it.end }.filter { it <= RICH_SEARCH_LIMIT }.maxOrNull()
+        val alternatives = head?.let { lookupWindow(input.substring(0, it)) }.orEmpty()
+        return (listOf(sentence.result.choice) + sentence.prefixes.asReversed() + alternatives).distinctBy { it.text }
+    }
+
+    private fun lookupWindow(window: String): List<WordCandidate> {
         val lattice = search(window, typed = true)
         val full = lattice.full()
         val extra = lattice.completions.sortedByDescending(Option::score)
@@ -58,7 +64,9 @@ class LocalPinyinEngine(
             if (!confidence.isFinite() || confidence <= 0) continue
             val geometry = ln(confidence.coerceAtMost(1f).toDouble())
             // A swipe always commits a complete decoding and never consumes a typed prefix.
-            for (option in search(spelling, typed = false).full()) {
+            val options = if (spelling.length <= RICH_SEARCH_LIMIT) search(spelling, typed = false).full()
+            else listOfNotNull(longSentence(spelling, shortcuts = false)?.result)
+            for (option in options) {
                 val lexical = (.045 / .57) * (option.score + 1.65)
                 merged.merge(option.choice.text, geometry + lexical, ::maxOf)
             }
@@ -66,6 +74,52 @@ class LocalPinyinEngine(
         return merged.entries.sortedWith(compareByDescending<Map.Entry<String, Double>> { it.value }
             .thenBy { it.key }).map { it.key }
     }
+
+    private data class Sentence(val result: Option, val prefixes: List<WordCandidate>)
+
+    // Beyond the interactive N-best window, carry only the winning predecessor at each offset.
+    // Prefixes and the entire output are materialized once, after reaching the final raw letter.
+    private fun longSentence(raw: String, shortcuts: Boolean): Sentence? {
+        val previous = IntArray(raw.length + 1)
+        val chosen = arrayOfNulls<String>(previous.size)
+        val history = arrayOfNulls<String>(previous.size)
+        val scores = DoubleArray(previous.size) { Double.NEGATIVE_INFINITY }
+        val locked = explicitSyllables(raw)
+        scores[0] = 0.0
+        history[0] = ""
+        for (start in raw.indices) {
+            val context = history[start] ?: continue
+            for (edge in index.matches(raw, start, shortcuts, complete = false, locked).edges) {
+                val pair = pairs.weight(context, edge.word)
+                val score = scores[start] + edge.score - 1.65 + pairScore(pair)
+                if (score <= scores[edge.end]) continue
+                scores[edge.end] = score
+                previous[edge.end] = start
+                chosen[edge.end] = edge.word
+                history[edge.end] = pairs.extendHistory(context, edge.word)
+            }
+            history[start] = null
+        }
+        if (chosen.last() == null) return null
+
+        val ends = ArrayList<Int>()
+        var at = raw.length
+        while (at > 0) {
+            ends.add(at)
+            at = previous[at]
+        }
+        val prefixes = mutableListOf<WordCandidate>()
+        val text = buildString {
+            for (i in ends.indices.reversed()) {
+                val end = ends[i]
+                append(checkNotNull(chosen[end]))
+                if (prefixes.size < 3 && end < raw.length) prefixes.add(WordCandidate(toString(), end))
+            }
+        }
+        return Sentence(Option(WordCandidate(text, raw.length), scores.last()), prefixes)
+    }
+
+    private fun pairScore(frequency: Int) = if (frequency > 0) .19 * ln(1.0 + frequency) else 0.0
 
     private inner class Lattice(val raw: String) {
         val beams = Array(raw.length + 1) { mutableListOf<Path>() }
@@ -141,7 +195,7 @@ class LocalPinyinEngine(
                 val bucket = lattice.beams[end]
                 for (path in from) for (edge in bestEdges) {
                     val frequency = if (path.terms == 0) 0 else pairs.weight(path.text, edge.word)
-                    val context = if (frequency == 0) 0.0 else .19 * ln(1.0 + frequency)
+                    val context = pairScore(frequency)
                     val score = path.score + edge.score - 1.65 + context
                     val text = path.text + edge.word
                     val existing = bucket.indexOfFirst { it.text == text }
@@ -212,5 +266,8 @@ class LocalPinyinEngine(
         return value.takeIf { it[0] != '\'' && "''" !in it && it.all { c -> c in 'a'..'z' || c == '\'' } }
     }
 
-    private companion object { const val BEAM = 8 }
+    private companion object {
+        const val BEAM = 8
+        const val RICH_SEARCH_LIMIT = 256
+    }
 }

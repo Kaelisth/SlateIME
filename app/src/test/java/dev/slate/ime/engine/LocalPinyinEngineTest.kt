@@ -137,6 +137,29 @@ class LocalPinyinEngineTest {
         assertEquals(WordCandidate("你好".repeat(18), long.length), engine.lookup(long).first())
     }
 
+    @Test fun longSentenceConsumesEveryLetterAndEarlySelectionLeavesDecodableSuffix() {
+        // Position 256 is inside a two-syllable word.
+        val raw = "nihao".repeat(1000)
+        val expected = "你好".repeat(1000)
+        val options = engine.lookup(raw)
+        assertEquals(WordCandidate(expected, raw.length), options.first())
+        val prefix = options.first { it.text == "你好" }
+        assertEquals(5, prefix.consumed)
+        val remaining = raw.drop(prefix.consumed)
+        assertEquals(WordCandidate(expected.removePrefix("你好"), remaining.length), engine.lookup(remaining).first())
+        assertEquals(expected, glide(raw).first())
+    }
+
+    @Test fun longSentencePreservesExplicitBoundariesAndTheirConsumedOffsets() {
+        val raw = List(18) { "xi'an'fang'an'fan'gan" }.joinToString("'")
+        val expected = "西安方案反感".repeat(18)
+        val options = engine.lookup(raw)
+        assertEquals(WordCandidate(expected, raw.length), options.first())
+        val firstWord = options.first { it.text == "西安" }
+        assertEquals("xi'an'", raw.take(firstWord.consumed))
+        assertEquals(expected, firstWord.text + engine.lookup(raw.drop(firstWord.consumed)).first().text)
+    }
+
     @Test fun warmedLookupBudgetIncludesSentenceAndAbbreviatedQueries() {
         val converter = shippedEngine()
         val inputs = listOf("shi", "nih", "nihao", "nijintianzenmeyang", "njtzmy", "zhongg", "fang'an")

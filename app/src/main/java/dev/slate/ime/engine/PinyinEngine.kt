@@ -37,6 +37,11 @@ class PhrasePairs private constructor(private val followers: Map<String, Map<Str
         return words.take(10)
     }
 
+    internal fun extendHistory(previous: String, word: String): String {
+        val limit = lengths.firstOrNull() ?: return ""
+        return if (word.length >= limit) word.takeLast(limit) else previous.takeLast(limit - word.length) + word
+    }
+
     internal fun weight(context: String, word: String): Int {
         for (length in lengths) {
             if (length <= context.length) followers[context.takeLast(length)]?.get(word)?.let { return it }
